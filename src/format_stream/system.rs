@@ -50,6 +50,7 @@ pub(crate) fn handle_system_event(
         "task_notification" => write_task_notification(v, out, task_descriptions)?,
         "task_updated" => write_task_updated(v, out, task_descriptions)?,
         "notification" => write_notification(v, out)?,
+        "informational" => write_informational(v, out)?,
         "ui_log" => write_ui_log(v, out)?,
         "permission_denied" => write_permission_denied(v, out)?,
         "api_retry" => write_api_retry(v, out)?,
@@ -308,7 +309,7 @@ fn write_task_progress(v: &serde_json::Value, out: &mut impl Write) -> Result<()
     }
     let mut attrs = Vec::new();
     if let Some(tool) = v["last_tool_name"].as_str().filter(|tool| !tool.is_empty()) {
-        attrs.push(tool.to_string());
+        attrs.push(truncate_inline(tool, 80));
     }
     if let Some(tokens) = v["usage"]["total_tokens"]
         .as_u64()
@@ -467,7 +468,11 @@ fn write_task_updated(
             )?;
         }
         status if !status.is_empty() => {
-            writeln!(out, "\x1b[2m  \u{2139} Task {status}{owner}\x1b[0m")?;
+            writeln!(
+                out,
+                "\x1b[2m  \u{2139} Task {}{owner}\x1b[0m",
+                truncate_inline(status, 40)
+            )?;
         }
         // status を伴わない patch もある。バックグラウンド移行はタスクの出力が
         // インラインに出なくなる理由そのものなので、状態変化として表示する。
@@ -530,6 +535,15 @@ fn write_notification(v: &serde_json::Value, out: &mut impl Write) -> Result<()>
         } else {
             writeln!(out, "\x1b[33m  \u{26a0} Notification: {}\x1b[0m", detail)?;
         }
+    }
+    Ok(())
+}
+
+/// Claude Code がフック等から受け取った案内を、本文と独立した 1 行で表示する。
+fn write_informational(v: &serde_json::Value, out: &mut impl Write) -> Result<()> {
+    let text = truncate_inline(v["content"].as_str().unwrap_or(""), 160);
+    if !text.trim().is_empty() {
+        writeln!(out, "\x1b[2m  \u{2139} Notice: {text}\x1b[0m")?;
     }
     Ok(())
 }

@@ -40,7 +40,8 @@ pub(crate) fn handle_tool_result_event(
             continue;
         }
         let id = item["tool_use_id"].as_str().unwrap_or("");
-        let name = tool_id_map.get(id).map(|s| s.as_str()).unwrap_or("?");
+        let raw_name = tool_id_map.get(id).map(|s| s.as_str()).unwrap_or("?");
+        let name = truncate_inline(raw_name, 80);
         let is_error = item["is_error"].as_bool().unwrap_or(false);
         let owner = subagent_attribution(value);
         let metadata = build_metadata(value, id, is_error);

@@ -7,6 +7,7 @@ use std::io::Write;
 
 use crate::format_stream::diff::format_tool_diff;
 use crate::format_stream::tools::detail::extract_tool_detail;
+use crate::format_stream::util::truncate_inline;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum BlockKind {
@@ -312,13 +313,14 @@ pub(crate) fn write_tool_use(
     owner: &str,
 ) -> Result<()> {
     let detail = extract_tool_detail(tool_name, input_json);
+    let label = truncate_inline(tool_name, 80);
     if detail.is_empty() {
-        writeln!(out, "\x1b[36m\u{1f527} {}{}\x1b[0m", tool_name, owner)?;
+        writeln!(out, "\x1b[36m\u{1f527} {label}{owner}\x1b[0m")?;
     } else {
         writeln!(
             out,
             "\x1b[36m\u{1f527} {}{}\x1b[0m \x1b[2m{}\x1b[0m",
-            tool_name, owner, detail
+            label, owner, detail
         )?;
     }
     if let Some(diff) = format_tool_diff(tool_name, input_json) {

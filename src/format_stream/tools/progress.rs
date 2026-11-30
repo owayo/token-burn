@@ -3,6 +3,8 @@
 use anyhow::Result;
 use std::io::Write;
 
+use crate::format_stream::util::truncate_inline;
+
 /// `tool_progress`: ツール名と経過時間を表示し、長時間処理が生存中だと分かるようにする。
 pub(crate) fn handle_tool_progress(value: &serde_json::Value, out: &mut impl Write) -> Result<()> {
     let tool_name = value["tool_name"].as_str().unwrap_or("");
@@ -16,7 +18,7 @@ pub(crate) fn handle_tool_progress(value: &serde_json::Value, out: &mut impl Wri
     writeln!(
         out,
         "\x1b[2m  \u{23f1} {} running ({})\x1b[0m",
-        tool_name,
+        truncate_inline(tool_name, 80),
         format_elapsed(elapsed_seconds)
     )?;
     Ok(())

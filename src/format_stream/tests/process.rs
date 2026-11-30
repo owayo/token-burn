@@ -3,6 +3,54 @@
 use super::*;
 
 #[test]
+fn informational_notice_is_shown_separately_from_text() {
+    let input = [
+        r#"{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Before"}}}"#,
+        r#"{"type":"system","subtype":"informational","level":"notice","content":"PostToolUse: Check the repeated\n\u001b[2Jfailure."}"#,
+        r#"{"type":"system","subtype":"informational","level":"notice","content":" \n "}"#,
+        r#"{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"After"}}}"#,
+    ]
+    .join("\n");
+    let output = run_process(&input);
+    assert!(!output.contains("\x1b[2J"));
+    let clean = strip_ansi(&output);
+    assert_eq!(
+        clean.lines().collect::<Vec<_>>(),
+        [
+            "Before",
+            "  ℹ Notice: PostToolUse: Check the repeated failure.",
+            "After"
+        ]
+    );
+}
+
+#[test]
+fn external_tool_names_and_task_states_stay_on_single_lines() {
+    let input = [
+        r#"{"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"tool_1","name":"Tool\nName\u001b[2J"}}}"#,
+        r#"{"type":"stream_event","event":{"type":"content_block_stop","index":0}}"#,
+        r#"{"type":"tool_progress","tool_name":"Tool\nName\u001b[2J","elapsed_time_seconds":5}"#,
+        r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"tool_1"}]}}"#,
+        r#"{"type":"system","subtype":"task_progress","description":"Example task","last_tool_name":"Tool\nName\u001b[2J"}"#,
+        r#"{"type":"system","subtype":"task_updated","patch":{"status":"waiting\nfor\u001b[2J output"}}"#,
+    ]
+    .join("\n");
+    let output = run_process(&input);
+    assert!(!output.contains("\x1b[2J"));
+    let clean = strip_ansi(&output);
+    assert_eq!(
+        clean.lines().collect::<Vec<_>>(),
+        [
+            "🔧 Tool Name",
+            "  ⏱ Tool Name running (5s)",
+            "  ✓ Tool Name",
+            "  🔄 Example task (Tool Name)",
+            "  ℹ Task waiting for output",
+        ]
+    );
+}
+
+#[test]
 fn permission_denied_does_not_join_an_open_thinking_line() {
     let input = [
         r#"{"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}}"#,
