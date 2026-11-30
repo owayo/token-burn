@@ -306,7 +306,7 @@ ai-usage 連携が有効なとき、`rate_limit_threshold`（%）は 2 経路で
 
 | フィールド | 内容 |
 |---|---|
-| `session_id` | 再開するセッション（UUID）。`classify-result` が分類に使うのと同じ `result` イベント（`classify::select_result`）から取り、無ければ `system` / `init` へ落ちる |
+| `session_id` | 再開するセッション（UUID）。`classify-result` が分類に使うのと同じ `result` イベント（`classify::ResultEvents`）から取り、無ければ `system` / `init` へ落ちる |
 | `interrupted_at` | 中断を記録した時刻 |
 | `retry_after` | 任意。これより前に再開しても同じ 5 時間枠で拒否されると見積もった時刻（後述「リセット前の保留」） |
 | `retry_basis_percent` | 任意。拒否されたときの 5 時間枠の使用率（%、API の値）。`retry_after` と一緒に記録し、次の実行の開始時に実データと比べて回復を確かめる。以前の版の記録には無い |
@@ -458,7 +458,9 @@ codex の人間向けの出力は、ファイルを変更するコマンドや�
 
 `claude` エージェントのタスク完了後は `token-burn classify-result <jsonl>` により jsonl 最終 `result` イベントの `is_error` / `api_error_status` を解析して分類し、終了コード（**0 = 成功 / 1 = 失敗 / 2 = レート制限 / 3 = リトライ可能 / 4 = 再開不能**）で返します。
 
-ただし末尾に続く「何もしなかった通知のターン」の result（`origin.kind:"task-notification"` かつ `num_turns:0` かつ `is_error` が true でない）は読み飛ばし、その前の result で分類します（`classify::select_result`。`resume::inspect_interruption` が取り出す `session_id` と上限到達のメッセージも同じ規則で選ぶ）。メインのターンが 429 で終わっても、バックグラウンドのサブエージェントの終了通知を受けたターンがモデルを呼ばずに `is_error:false`・`result:""` で終わり、それが最後の result になります（実ログ 3 件。1 件は 3 つ続いた）。これで分類すると「成功」になり、中断したタスクを `state.json` に処理済みとして記録し、中断したセッションを保存しないため、手動リセットの後も次の実行でも再開されません。正常な実行でも通知のターンの result が最後に来ることはありますが、そのときはモデルが通知に応答している（`num_turns` が 1 以上）ので、読み飛ばしません。
+ただし末尾に続く「何もしなかった通知のターン」の result（`origin.kind:"task-notification"` かつ `num_turns:0` かつ `is_error` が true でない）は読み飛ばし、その前の result で分類します（`classify::ResultEvents`。`resume::read_interruption` が取り出す `session_id` と上限到達のメッセージも同じ規則で選ぶ）。メインのターンが 429 で終わっても、バックグラウンドのサブエージェントの終了通知を受けたターンがモデルを呼ばずに `is_error:false`・`result:""` で終わり、それが最後の result になります（実ログ 3 件。1 件は 3 つ続いた）。これで分類すると「成功」になり、中断したタスクを `state.json` に処理済みとして記録し、中断したセッションを保存しないため、手動リセットの後も次の実行でも再開されません。正常な実行でも通知のターンの result が最後に来ることはありますが、そのときはモデルが通知に応答している（`num_turns` が 1 以上）ので、読み飛ばしません。
+
+`classify::read_events` は JSONL を 1 行ずつ読み、分類や中断記録に必要な種類だけを展開します。`ResultEvents` が保持する result は 1 件です。読み込みに必要なメモリは、最長行と保持するイベントの大きさに応じます。読み込みや UTF-8 の検証に失敗したときは、そのログを使った完了・中断記録を作りません。
 
 - 成功 (`is_error:false`) → `state.json` に記録
 - レート制限（下記の判定に合致） → `failed-N` マーカー。`state.json` には記録しない。そのセッションの `session_id` を `resume.json` へ保存し、次の実行で続きから再開する（前述「中断セッションの再開（resume）」）
@@ -562,6 +564,7 @@ jsonl ファイルが存在しない場合は result イベント無しと等価
 - `vcs_state_changed` は git hook（`git-sc` 等）による自動 commit / push の通知で、`⎇ VCS <kind> (<branch>)` として表示する。無人実行中にコミットや push が作られた事実はセッション後の変更追跡の起点であり、落とすと「いつの間にかコミットが増えている」理由をログから追えない。`branch` は実データの `push` に付随し、`main` へ push したのか作業ブランチへ push したのかで影響範囲が全く違うため kind と併記する（`cwd` は対象リポジトリと重複するので表示しない）
 - 合成 user メッセージ（`isSynthetic: true`）のうち、フックの差し戻し（第 1 行が `<Event> hook feedback:`）を `⚠ Hook feedback (<Event>): <内容>` として表示する。Stop フックが exit 2 / タイムアウトで終わると Claude Code はその内容を合成 user メッセージとしてモデルへ差し戻すが、これは `system` の `hook_response` にも `notification` にも現れない（実データの `"Stop hook feedback:\n⏱ Stop hook timed out after 120s: cargo"`）。無人実行では Stop フックが自動コミット / push を担うため、落とすと「仕事は終わったのにコミットされていない」理由をログから追えない。同じ `isSynthetic` でもスキル本文の注入（`"Base directory for this skill: ..."`）は SKILL.md 全文を含んで巨大になり `Skill` ツール行と重複するため表示しない
 - プラグインが画面へ出すログ（`system` / `ui_log`）を `  ℹ <プラグイン名>: <本文>`（dim、本文は 1 行に畳んで 160 文字まで）として表示する。実データでは「its session.append hook was skipped. "<別のプラグイン>" runs first and sent the event on past it.」のように、プラグインのフックが実行されなかった事実を伝える。対話実行なら画面に出る内容だが、`-p` の無人実行ではこのイベントにしか残らず、未知の subtype として捨てていた頃はフックが動かなかった理由を追えなかった。利用者に対応を求める内容ではないので、警告色（`⚠ Notification`）にはしない
+- `system/informational` の `content` は `Notice:` を付けて独立した 1 行に表示する。空の案内は表示せず、ツール名やタスク状態と同様に端末制御シーケンスと改行を除去する。
 - Claude Code のシステム通知（`notification`。例: stop hook エラー）と、出力を伴う hook 診断（`hook_progress` / `hook_response` の output / stderr / stdout）。候補キーの走査には `first_string` ではなく `first_non_empty_string` を使う。実データの `hook_response` は `output` / `stdout` / `stderr` を常に持ち、失敗時は stderr にだけ内容が入るため、値が文字列でありさえすれば空文字でも確定する `first_string` だと `output:""` が採用されてフォールバックが到達不能になり、診断が最も欲しい場面で "no output" にしかならなかった。成功したフックが中身の無い JSON（`{}` / `[]`。フックの「指示なし」）だけを出したときは出力が無いのと同じに扱う（`is_empty_hook_json`）。実データでは SessionStart フックの応答 28 件中 7 件が `{}\n` で、成功しているのにどの実行でも冒頭に `⚠ Hook SessionStart:startup (outcome:success, exit:0): {}` が出ていた。失敗したフックでは出力をそのまま残す
 - JSON として解釈できない行（`codex` 等のプレーンテキスト出力、claude ラッパーのバナー、`2>&1` で合流した stderr）は内容をそのまま独立行へ出す（エスケープシーケンスと制御文字だけは除く。後述「制御文字の除去」）。JSON として読めても `type` を持つオブジェクトでない行（数値・文字列・配列・`null`・`type` の無いオブジェクト）はイベントではないので、同じく素通しで出す。イベントの分岐へ流していた頃は黙って捨てられ、stderr に合流したラッパーやフックの出力がペインにも `.log` にも残らなかった。このとき system / `rate_limit_event` / `user` / `tool_progress` と同じく、開きっぱなしの思考・テキスト行を閉じてから書く。タスクスクリプトは `claude ... 2>&1 | format-stream` で stderr を同じパイプへ合流させるため、`API Error: Connection closed mid-response.` のような stderr 行が思考ブロックの途中に到着し得る。直接書くと `💭 ..API Error: ...` の形で連結され、行末のリセットが dim を打ち消して以降の進捗ドット表示まで崩れる
 - 表示対象の system / `rate_limit_event` / `user`（ツール完了行） / `tool_progress` は先にバッファへ描画し、出力がある場合だけ開いている本文・思考行を閉じてから独立行へ書く。バックグラウンド/非同期ツールの完了とハートビートは次ターンのテキスト・思考 delta の途中にも到着するため、直接書くと開きっぱなしの行へ連結される（実ログの整形結果に `💭   ✓ WebFetch` の形が 38 件あった）。実ログでは text delta の `I` と `'ll` の間に rate-limit 通知が到着し、単語中へ通知が連結されていた。`thinking_tokens` / 詳細のない `allowed` など無視対象イベントではバッファが空なので、本文へ不要な改行を増やさない

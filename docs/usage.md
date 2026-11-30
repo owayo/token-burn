@@ -96,6 +96,10 @@ Only one run can be active for a configuration at a time. Use `token-burn attach
 
 ## Logs and state
 
+Claude Code informational notices appear on their own line in the worker pane and formatted log. Tool names and task states are also kept on one line, with terminal control sequences removed.
+
+Result classification and interrupted-session recording read Claude Code JSONL one line at a time. Both use the same result selection rule and skip trailing notification turns that performed no work when an earlier result is available.
+
 - **Classification failures**: An abnormal classifier exit records a failure even if the AI command exited successfully
 - **Collision-safe logs**: Per-task logs are numbered to avoid overwrite when display names collide
 - **Logging pipeline safety**: Marks a task failed if `format-stream` / `format-codex`, `tee`, or raw jsonl capture fails instead of recording it as completed. A target directory deleted or renamed between scan and execution is reported accurately as `target directory is unavailable` instead of an unrelated logging pipeline failure
