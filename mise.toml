@@ -5,8 +5,8 @@
 # profile と components を明示する。省略すると rustup の既定 profile に依存し、
 # GitHub Actions の minimal profile には rustfmt / clippy が無いため `make ci` が失敗する。
 # minimal に Makefile で使うコンポーネントだけを追加する。
-rust = { version = "1.99.1", profile = "minimal", components = ["rustfmt", "clippy"] }
+rust = { version = "1.100.0", profile = "minimal", components = ["rustfmt", "clippy"] }
 
 [env]
-# Ship the Windows CRT in the executable; the ZIP does not require a separate runtime installer.
+# Windows の CRT を実行ファイルに組み込み、ZIP 版を追加のランタイムなしで起動できるようにする。
 CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS = "-C target-feature=+crt-static"
