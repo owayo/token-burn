@@ -1,3 +1,8 @@
+use serde::Deserialize;
+use serde_json::Value;
+use std::borrow::Cow;
+use std::fs::File;
+use std::io::{self, BufRead, BufReader};
 use std::path::Path;
 
 /// Claude stream-json の result イベントから導出されるタスク結果分類。
@@ -105,56 +110,92 @@ fn is_idle_notification_turn(result: &serde_json::Value) -> bool {
         && result["is_error"].as_bool() != Some(true)
 }
 
-/// 分類に使う result を選ぶ。`results` は jsonl に出た順の result イベント。
-///
-/// 最後の result を使う。ただし末尾に続く「何もしなかった通知のターン」
-/// （[`is_idle_notification_turn`]）は読み飛ばし、その前の result を使う。すべてが
-/// それなら、従来どおり最後の result を使う。
-///
-/// `classify-result`（[`classify_content`]）と中断したセッションの保存
-/// （`resume::inspect_interruption` が取り出す session_id と上限到達のメッセージ）は、
-/// 必ずこれで同じ result を選ぶ。別々に選ぶと、レート制限と分類したのに保存する
-/// メッセージは空の通知 result から取る、といったずれが起きる。
-pub fn select_result(results: &[serde_json::Value]) -> Option<&serde_json::Value> {
-    results
-        .iter()
-        .rev()
-        .find(|result| !is_idle_notification_turn(result))
-        .or_else(|| results.last())
+/// 分類と再開の両方で、末尾の何もしなかった通知ターンを読み飛ばす。
+/// そのような通知ターンしか無い場合は、最後の result を使う。
+#[derive(Default)]
+pub(crate) struct ResultEvents {
+    selected: Option<Value>,
 }
 
-/// jsonl ファイルから分類に使う `"type":"result"` イベント（[`select_result`]）を
+impl ResultEvents {
+    pub(crate) fn push(&mut self, result: Value) {
+        if !is_idle_notification_turn(&result)
+            || self.selected.as_ref().is_none_or(is_idle_notification_turn)
+        {
+            self.selected = Some(result);
+        }
+    }
+
+    pub(crate) fn into_selected(self) -> Option<Value> {
+        self.selected
+    }
+}
+
+#[derive(Deserialize)]
+struct EventType<'a> {
+    #[serde(rename = "type", borrow)]
+    kind: Cow<'a, str>,
+}
+
+/// 必要な種類のイベントだけを展開する。行バッファはファイル全体で使い回す。
+pub(crate) fn read_events(
+    mut reader: impl BufRead,
+    wanted: &[&str],
+    mut visit: impl FnMut(Value),
+) -> io::Result<()> {
+    let mut line = String::new();
+    while reader.read_line(&mut line)? != 0 {
+        let event = line.trim();
+        if event.starts_with('{')
+            && !serde_json::from_str::<EventType<'_>>(event)
+                .is_ok_and(|header| !wanted.contains(&header.kind.as_ref()))
+        {
+            // ヘッダーの読み取りに失敗した場合も同じ規則で読む。type が重複した行では
+            // 従来どおり Value が採る最後の値に従い、壊れた JSON 行は読み飛ばす。
+            if let Ok(value) = serde_json::from_str::<Value>(event)
+                && value["type"]
+                    .as_str()
+                    .is_some_and(|kind| wanted.contains(&kind))
+            {
+                visit(value);
+            }
+        }
+        line.clear();
+    }
+    Ok(())
+}
+
+/// jsonl ファイルから分類に使う `"type":"result"` イベント（[`ResultEvents`]）を
 /// 取り出して分類する。
 /// ファイルが存在しない場合は Success（result イベントなしと等価）として扱うが、
 /// 権限エラーや I/O エラーで読めない場合は Failed として返す（成功扱いで
 /// state.json に誤記録するのを防ぐ）。
 pub fn classify_jsonl(path: &Path) -> ResultClass {
-    match std::fs::read_to_string(path) {
-        Ok(content) => classify_content(&content),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => ResultClass::Success,
-        Err(e) => ResultClass::Failed(format!("failed to read jsonl {}: {}", path.display(), e)),
+    match File::open(path)
+        .map(BufReader::new)
+        .and_then(classify_reader)
+    {
+        Ok(class) => class,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => ResultClass::Success,
+        Err(e) => ResultClass::Failed(format!("failed to read jsonl {}: {e}", path.display())),
     }
 }
 
-pub fn classify_content(content: &str) -> ResultClass {
-    let mut results: Vec<serde_json::Value> = Vec::new();
-    for line in content.lines() {
-        let line = line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
-            continue;
-        };
-        if v.get("type").and_then(|t| t.as_str()) == Some("result") {
-            results.push(v);
-        }
-    }
+fn classify_reader(reader: impl BufRead) -> io::Result<ResultClass> {
+    let mut results = ResultEvents::default();
+    read_events(reader, &["result"], |value| results.push(value))?;
+    Ok(results
+        .into_selected()
+        .as_ref()
+        .map_or(ResultClass::Success, classify_result))
+}
 
-    let Some(v) = select_result(&results) else {
-        return ResultClass::Success;
-    };
+#[cfg(test)]
+pub(crate) fn classify_content(content: &str) -> ResultClass {
+    classify_reader(content.as_bytes()).unwrap()
+}
 
+fn classify_result(v: &Value) -> ResultClass {
     let is_error = v.get("is_error").and_then(|b| b.as_bool()).unwrap_or(false);
     if !is_error {
         return ResultClass::Success;
@@ -366,6 +407,33 @@ mod tests {
             ResultClass::Failed(msg) => assert!(msg.contains("failed to read jsonl")),
             other => panic!("expected Failed for I/O error, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn classify_jsonl_fails_on_invalid_utf8_after_a_result() {
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(
+            tmp.path(),
+            b"{\"type\":\"result\",\"is_error\":false}\n\xff",
+        )
+        .unwrap();
+        assert!(matches!(classify_jsonl(tmp.path()), ResultClass::Failed(_)));
+    }
+
+    #[test]
+    fn classify_reader_handles_escaped_types_and_keeps_the_last_valid_result() {
+        let input = [
+            r#"{"type":"result","type":"assistant","is_error":false}"#,
+            r#"{"type":"res\u0075lt","is_error":true,"api_error_status":503,"result":"unavailable"}"#,
+            r#"{"type":"result","is_error":false,"broken":}"#,
+            r#"{"type":"assistant","message":{"type":"result","is_error":false}}"#,
+        ]
+        .join("\r\n");
+        let reader = BufReader::with_capacity(7, input.as_bytes());
+        assert_eq!(
+            classify_reader(reader).unwrap(),
+            ResultClass::Retryable("unavailable".to_string())
+        );
     }
 
     #[test]
@@ -797,12 +865,14 @@ mod tests {
     /// すべてが何もしなかった通知のターンなら、従来どおり最後の result を使う。
     #[test]
     fn select_result_falls_back_to_the_last_result() {
-        assert_eq!(select_result(&[]), None);
+        assert_eq!(ResultEvents::default().into_selected(), None);
         let idle: serde_json::Value = serde_json::from_str(IDLE_NOTIFICATION).unwrap();
         let mut last = idle.clone();
         last["result_index"] = 2.into();
-        let results = [idle, last.clone()];
-        assert_eq!(select_result(&results), Some(&last));
+        let mut results = ResultEvents::default();
+        results.push(idle);
+        results.push(last.clone());
+        assert_eq!(results.into_selected(), Some(last));
         assert_eq!(
             classify_content(&[IDLE_NOTIFICATION, IDLE_NOTIFICATION].join("\n")),
             ResultClass::Success

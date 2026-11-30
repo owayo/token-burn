@@ -18,8 +18,11 @@ use chrono::{DateTime, FixedOffset, Local, SubsecRound, TimeZone};
 use colored::Colorize;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::fs::File;
+use std::io::{self, BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
+use crate::classify::{ResultEvents, read_events};
 use crate::rate_control::{self, FileLock};
 
 /// 再開に続けて失敗してよい回数。これに達したら記録を捨て、次回は新規セッションで始める。
@@ -342,7 +345,7 @@ pub fn is_valid_session_id(id: &str) -> bool {
 /// 中断した実行の jsonl から読み取れた情報。
 #[derive(Debug, Default, PartialEq)]
 pub struct Interruption {
-    /// 分類に使う `result`（`classify::select_result`。無ければ `system/init`）の
+    /// 分類に使う `result`（無ければ `system/init`）の
     /// session_id。UUID でなければ `None`。
     pub session_id: Option<String>,
     /// 5 時間枠の拒否から読めた再開可能時刻（Unix epoch 秒、猶予込み）。
@@ -353,21 +356,16 @@ pub struct Interruption {
     pub message: Option<String>,
 }
 
-/// jsonl の内容から、再開に必要な情報を取り出す。`now` は Unix epoch 秒。
-pub fn inspect_interruption(content: &str, now: i64) -> Interruption {
-    let mut results: Vec<serde_json::Value> = Vec::new();
+/// jsonl を順に読み、再開に必要な情報を取り出す。`now` は Unix epoch 秒。
+fn read_interruption(reader: impl BufRead, now: i64) -> io::Result<Interruption> {
+    let mut results = ResultEvents::default();
     let mut init_session: Option<String> = None;
     let mut last_rejected: Option<serde_json::Value> = None;
 
-    for line in content.lines() {
-        let line = line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
-            continue;
-        };
-        match v.get("type").and_then(|t| t.as_str()) {
+    read_events(
+        reader,
+        &["result", "system", "rate_limit_event"],
+        |v| match v["type"].as_str() {
             Some("result") => results.push(v),
             Some("system") if v.get("subtype").and_then(|s| s.as_str()) == Some("init") => {
                 if let Some(id) = v.get("session_id").and_then(|s| s.as_str()) {
@@ -380,25 +378,27 @@ pub fn inspect_interruption(content: &str, now: i64) -> Interruption {
                 last_rejected = Some(v);
             }
             _ => {}
-        }
-    }
+        },
+    )?;
 
     // session_id とメッセージは、classify-result が分類に使うのと同じ result から取る。
     // 最後の result をそのまま使うと、上限到達の後に続く「何もしなかった通知のターン」の
     // result（`result:""`）でメッセージが消え、レート制限で保存した記録に上限到達の文言が
     // 残らない。
-    let result = crate::classify::select_result(&results);
+    let result = results.into_selected();
     let result_session = result
+        .as_ref()
         .and_then(|r| r.get("session_id"))
         .and_then(|s| s.as_str());
     let message = result
+        .as_ref()
         .and_then(crate::classify::result_message)
         .filter(|m| !m.is_empty());
 
     let retry_after = last_rejected
         .as_ref()
         .and_then(|v| five_hour_retry_after(v, now));
-    Interruption {
+    Ok(Interruption {
         session_id: result_session
             .filter(|id| is_valid_session_id(id))
             .map(str::to_string)
@@ -408,7 +408,12 @@ pub fn inspect_interruption(content: &str, now: i64) -> Interruption {
             .and(last_rejected.as_ref())
             .and_then(five_hour_usage_percent),
         message: message.map(|m| truncate_message(&m)),
-    }
+    })
+}
+
+#[cfg(test)]
+fn inspect_interruption(content: &str, now: i64) -> Interruption {
+    read_interruption(content.as_bytes(), now).unwrap()
 }
 
 /// 拒否イベントに載っている 5 時間枠の使用率（%）。読めなければ `None`。
@@ -465,12 +470,12 @@ pub fn save_from_jsonl(
     jsonl: &Path,
     prompt_file: &Path,
 ) -> Result<ResumeEntry> {
-    let content = std::fs::read_to_string(jsonl)
+    let now = Local::now().fixed_offset().trunc_subsecs(0);
+    let interruption = File::open(jsonl)
+        .and_then(|file| read_interruption(BufReader::new(file), now.timestamp()))
         .with_context(|| format!("failed to read {}", jsonl.display()))?;
     let prompt = std::fs::read_to_string(prompt_file)
         .with_context(|| format!("failed to read {}", prompt_file.display()))?;
-    let now = Local::now().fixed_offset().trunc_subsecs(0);
-    let interruption = inspect_interruption(&content, now.timestamp());
     let session_id = interruption.session_id.with_context(|| {
         format!(
             "no Claude Code session id found in {} — the session cannot be resumed",
@@ -994,6 +999,22 @@ mod tests {
             ResumeStore::load_or_warn(&path).get("claude", Path::new("/tmp/repo")),
             Some(&saved)
         );
+    }
+
+    #[test]
+    fn save_from_jsonl_does_not_record_a_session_from_an_unreadable_log() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("resume.json");
+        let jsonl = tmp.path().join("task.jsonl");
+        let prompt = tmp.path().join("prompt.txt");
+        let mut input = interrupted_jsonl(Utc::now().timestamp() + 600).into_bytes();
+        input.extend_from_slice(b"\n\xff");
+        std::fs::write(&jsonl, input).unwrap();
+        std::fs::write(&prompt, "review").unwrap();
+
+        let error = save_from_jsonl(&path, "claude", tmp.path(), &jsonl, &prompt).unwrap_err();
+        assert!(error.to_string().contains("failed to read"));
+        assert!(!path.exists());
     }
 
     /// 再開後に失敗したことがあっても、同じセッションがレート制限まで走れたら失敗回数は
