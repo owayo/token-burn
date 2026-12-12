@@ -3,6 +3,67 @@
 use super::*;
 
 #[test]
+fn input_only_results_show_main_and_per_model_usage() {
+    for (usage, model, expected) in [
+        (
+            serde_json::json!({"input_tokens": 120}),
+            serde_json::json!({"inputTokens": 120}),
+            "in:120 out:0",
+        ),
+        (
+            serde_json::json!({"cache_read_input_tokens": 120}),
+            serde_json::json!({"cacheReadInputTokens": 120}),
+            "in:0 out:0 cache_read:120",
+        ),
+    ] {
+        let event = serde_json::json!({
+            "type": "result", "usage": usage, "modelUsage": {"example": model, "unused": {}}
+        });
+        let clean = strip_ansi(&run_process(&event.to_string()));
+        assert!(clean.contains("📊 in:120 out:0"), "{clean}");
+        assert!(
+            clean.contains(&format!("example $0.0000 ({expected})")),
+            "{clean}"
+        );
+        assert!(!clean.contains("unused"), "{clean}");
+    }
+}
+
+#[test]
+fn result_metadata_is_confined_to_its_footer_line() {
+    let label = "first\n\u{1b}[35msecond";
+    let event = serde_json::json!({
+        "type": "result", "model": label, "stop_reason": label,
+        "usage": {"service_tier": label, "speed": label, "inference_geo": label},
+        "modelUsage": {(label): {"outputTokens": 1}},
+        "subagent_stats": {"spawned": 1, "by_type": {(label): 1}},
+        "origin": {"kind": label}, "terminal_reason": label,
+        "fast_mode_state": label, "fast_mode_disabled_reason": label,
+        "permission_denials": [{"tool_name": label}]
+    });
+    let output = run_process(&event.to_string());
+    assert!(!output.contains("\x1b[35m"));
+    let clean = strip_ansi(&output);
+    for expected in [
+        "[first second:1]",
+        "model first second",
+        "stop first second",
+        "tier:first second speed:first second geo:first second",
+        "first second $0.0000",
+        "fast_mode first second",
+        "fast_mode disabled:first second",
+        "origin first second",
+        "terminal first second",
+        "permission_denials 1 (first second)",
+    ] {
+        assert!(
+            clean.contains(expected),
+            "欠けている表示: {expected}\n{clean}"
+        );
+    }
+}
+
+#[test]
 fn process_result_shows_terminal_reason_when_not_completed() {
     // terminal_reason が "completed" 以外の場合だけ表示する
     let input = r#"{"type":"result","subtype":"success","total_cost_usd":0.05,"duration_ms":5000,"usage":{"input_tokens":100,"output_tokens":50},"terminal_reason":"interrupted","permission_denials":[]}"#;

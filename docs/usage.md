@@ -96,7 +96,7 @@ Only one run can be active for a configuration at a time. Use `token-burn attach
 
 ## Logs and state
 
-Claude Code informational notices appear on their own line in the worker pane and formatted log. Tool names and task states are also kept on one line, with terminal control sequences removed.
+Claude Code informational notices appear on their own line in the worker pane and formatted log. Task notifications show elapsed time when Claude Code reports it, even when the notification has no token counts. Tool names, task states, and metadata in the result footer are formatted on one line per entry, with terminal control sequences removed.
 
 Result classification and interrupted-session recording read Claude Code JSONL one line at a time. Both use the same result selection rule and skip trailing notification turns that performed no work when an earlier result is available.
 

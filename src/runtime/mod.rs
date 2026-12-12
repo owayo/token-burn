@@ -134,7 +134,7 @@ pub fn launch(path: &Path) -> Result<()> {
         .stderr(log);
     #[cfg(windows)]
     command.current_dir(directory);
-    // SAFETY: setsid is async-signal-safe; the child has not created any threads.
+    // SAFETY: setsid は非同期シグナル安全で、この時点の子プロセスは単一スレッドで動く。
     #[cfg(unix)]
     unsafe {
         command.pre_exec(|| {

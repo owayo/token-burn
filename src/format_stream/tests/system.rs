@@ -13,6 +13,32 @@ fn render(json: &str) -> String {
 }
 
 #[test]
+fn task_notification_uses_top_level_duration_for_all_terminal_states() {
+    for status in ["completed", "failed", "stopped"] {
+        let event = serde_json::json!({
+            "subtype": "task_notification", "status": status, "duration_ms": 65_999
+        });
+        let output = render(&event.to_string());
+        assert!(output.contains("(1m 5s)"), "{status}: {output}");
+    }
+}
+
+#[test]
+fn task_notification_prefers_valid_usage_duration_and_keeps_token_count() {
+    for (nested, expected) in [
+        (serde_json::json!(0), "(0m 0s, 12 tokens)"),
+        (serde_json::json!("unknown"), "(1m 0s, 12 tokens)"),
+    ] {
+        let event = serde_json::json!({
+            "subtype": "task_notification", "status": "completed", "duration_ms": 60_000,
+            "usage": {"duration_ms": nested, "total_tokens": 12}
+        });
+        let output = render(&event.to_string());
+        assert!(output.contains(expected), "{output}");
+    }
+}
+
+#[test]
 fn permission_denied_shows_the_structured_reason_and_agent() {
     // ツール完了のエラー本文には、無人実行で承認できなかった理由が含まれない。
     let out = render(

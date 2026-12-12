@@ -185,7 +185,7 @@ fn write_subagent_summary(v: &serde_json::Value, out: &mut impl Write) -> Result
         if !kinds.is_empty() {
             let detail = kinds
                 .iter()
-                .map(|(kind, count)| format!("{kind}:{count}"))
+                .map(|(kind, count)| format!("{}:{count}", truncate_inline(kind, 80)))
                 .collect::<Vec<_>>()
                 .join(" ");
             parts.push(format!("[{detail}]"));
@@ -299,7 +299,7 @@ fn write_duration(v: &serde_json::Value, usage: &FooterUsage, out: &mut impl Wri
 fn write_token_summary(summary: &StreamSummary, out: &mut impl Write) -> Result<()> {
     let input = summary.usage.total_input_tokens();
     let output = summary.usage.output_tokens;
-    if output > 0 {
+    if input > 0 || output > 0 {
         // 思考トークンは出力トークンの内訳（実ログで 10〜52%）なので、出力へ加算せず
         // 括弧で内訳として添える。0 のときは省略してノイズを増やさない。
         let thinking = if summary.usage.thinking_tokens > 0 {
@@ -419,13 +419,17 @@ fn write_model_stop(summary: &StreamSummary, out: &mut impl Write) -> Result<()>
         .map(normalize_model_name)
         .filter(|model| !model.is_empty())
     {
-        writeln!(out, "\x1b[2m   model {}\x1b[0m", model)?;
+        writeln!(out, "\x1b[2m   model {}\x1b[0m", truncate_inline(model, 80))?;
     }
     if let Some(stop_reason) = &summary.stop_reason
         && !stop_reason.is_empty()
         && stop_reason != "end_turn"
     {
-        writeln!(out, "\x1b[2m   stop {}\x1b[0m", stop_reason)?;
+        writeln!(
+            out,
+            "\x1b[2m   stop {}\x1b[0m",
+            truncate_inline(stop_reason, 80)
+        )?;
     }
     Ok(())
 }
@@ -452,17 +456,17 @@ fn write_usage_metadata(v: &serde_json::Value, out: &mut impl Write) -> Result<(
         if let Some(service_tier) = usage.get("service_tier").and_then(|v| v.as_str())
             && !service_tier.is_empty()
         {
-            parts.push(format!("tier:{service_tier}"));
+            parts.push(format!("tier:{}", truncate_inline(service_tier, 40)));
         }
         if let Some(speed) = usage.get("speed").and_then(|v| v.as_str())
             && !speed.is_empty()
         {
-            parts.push(format!("speed:{speed}"));
+            parts.push(format!("speed:{}", truncate_inline(speed, 40)));
         }
         if let Some(inference_geo) = usage.get("inference_geo").and_then(|v| v.as_str())
             && !inference_geo.is_empty()
         {
-            parts.push(format!("geo:{inference_geo}"));
+            parts.push(format!("geo:{}", truncate_inline(inference_geo, 40)));
         }
         if let Some(iterations) = usage.get("iterations").and_then(|v| v.as_array())
             && !iterations.is_empty()
@@ -479,7 +483,7 @@ fn write_usage_metadata(v: &serde_json::Value, out: &mut impl Write) -> Result<(
 /// モデル別使用量の内訳を表示する（範囲は [`FooterUsage`]。新形式ならこの実行の分）。
 fn write_model_usage(usage: &FooterUsage, out: &mut impl Write) -> Result<()> {
     for (model_id, totals) in &usage.models {
-        if totals.cost_usd <= 0.0 && totals.output_tokens == 0 {
+        if totals.cost_usd <= 0.0 && totals.output_tokens == 0 && totals.total_input_tokens() == 0 {
             continue;
         }
         let mut extras = Vec::new();
@@ -513,7 +517,7 @@ fn write_model_usage(usage: &FooterUsage, out: &mut impl Write) -> Result<()> {
         writeln!(
             out,
             "\x1b[2m   {} ${:.4} (in:{} out:{}{})\x1b[0m",
-            normalize_model_name(model_id),
+            truncate_inline(normalize_model_name(model_id), 80),
             totals.cost_usd,
             format_number(totals.input_tokens),
             format_number(totals.output_tokens),
@@ -563,24 +567,40 @@ fn write_terminal_info(v: &serde_json::Value, out: &mut impl Write) -> Result<()
     if let Some(fast_mode) = v["fast_mode_state"].as_str()
         && fast_mode != "off"
     {
-        writeln!(out, "\x1b[2m   fast_mode {}\x1b[0m", fast_mode)?;
+        writeln!(
+            out,
+            "\x1b[2m   fast_mode {}\x1b[0m",
+            truncate_inline(fast_mode, 40)
+        )?;
     }
     if let Some(reason) = v["fast_mode_disabled_reason"].as_str()
         && !reason.is_empty()
     {
-        writeln!(out, "\x1b[2m   fast_mode disabled:{}\x1b[0m", reason)?;
+        writeln!(
+            out,
+            "\x1b[2m   fast_mode disabled:{}\x1b[0m",
+            truncate_inline(reason, 160)
+        )?;
     }
     if let Some(origin_kind) = v["origin"]["kind"].as_str()
         && !origin_kind.is_empty()
     {
-        writeln!(out, "\x1b[2m   origin {}\x1b[0m", origin_kind)?;
+        writeln!(
+            out,
+            "\x1b[2m   origin {}\x1b[0m",
+            truncate_inline(origin_kind, 80)
+        )?;
     }
     // 異常終了時の終了理由（completed 以外）を表示
     if let Some(reason) = v["terminal_reason"].as_str()
         && !reason.is_empty()
         && reason != "completed"
     {
-        writeln!(out, "\x1b[33m   terminal {}\x1b[0m", reason)?;
+        writeln!(
+            out,
+            "\x1b[33m   terminal {}\x1b[0m",
+            truncate_inline(reason, 80)
+        )?;
     }
     write_error_result(v, out)?;
     // 権限拒否されたツール呼び出しの件数を表示
@@ -592,6 +612,7 @@ fn write_terminal_info(v: &serde_json::Value, out: &mut impl Write) -> Result<()
             .filter_map(|denial| denial["tool_name"].as_str())
             .filter(|name| !name.is_empty())
             .take(3)
+            .map(|name| truncate_inline(name, 80))
             .collect();
         let detail = if tool_names.is_empty() {
             String::new()

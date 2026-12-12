@@ -348,7 +348,7 @@ fn write_task_notification(
     let status = v["status"].as_str().unwrap_or("");
     let report_description = report_task_description(v, task_descriptions);
     let summary = report_description.unwrap_or_else(|| v["summary"].as_str().unwrap_or(""));
-    let usage_attrs = task_notification_usage_attrs(&v["usage"]);
+    let usage_attrs = task_notification_usage_attrs(v);
     let usage_text = if usage_attrs.is_empty() {
         String::new()
     } else {
@@ -605,10 +605,14 @@ fn write_api_retry(v: &serde_json::Value, out: &mut impl Write) -> Result<()> {
     Ok(())
 }
 
-/// `task_notification.usage` が実データに無い場合は、未提供の値を 0 として表示しない。
-fn task_notification_usage_attrs(usage: &serde_json::Value) -> Vec<String> {
+/// 所要時間は usage の値を優先し、通知本体だけに記録された場合も拾う。
+fn task_notification_usage_attrs(notification: &serde_json::Value) -> Vec<String> {
+    let usage = &notification["usage"];
     let mut attrs = Vec::new();
-    if let Some(duration_ms) = usage["duration_ms"].as_u64() {
+    if let Some(duration_ms) = usage["duration_ms"]
+        .as_u64()
+        .or_else(|| notification["duration_ms"].as_u64())
+    {
         let dur_s = duration_ms / 1000;
         attrs.push(format!("{}m {}s", dur_s / 60, dur_s % 60));
     }
