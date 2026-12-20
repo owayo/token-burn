@@ -718,3 +718,7 @@ remote URL は、有効な `scheme://`（git の `is_url` と同じ `[A-Za-z0-9]
 - `rate_control` のテストで、早期解除より後の観測時刻は `after_lift(&lifted, n)`（解除時刻 + n 秒）で作ります。テストの冒頭で取った `now` から `now + 1` を作ると、`lift_pause` が解除時刻を取るまでに秒をまたいだとき解除と同じ秒になり、観測が無視されて並列の全テストの負荷の下でだけ失敗していました。
 - タスクスクリプトは対象ディレクトリへの `cd` をパイプラインと分けて発行します。`build_shell_command` は `cd` を含めず、`build_task_script` が手前で `cd <dir> || { ...; return 0; }` を出します。`cd X && cmd 2>&1 | format-stream | tee log` と書くと bash は `cd X && (3 要素パイプライン)` と解釈するため、cd 失敗時はパイプラインが実行されず `PIPESTATUS` が cd の 1 要素だけになります。すると `FORMAT_EXIT` / `TEE_EXIT` が空文字に展開されて `[ "" -ne 0 ]` が `integer expression expected` を吐き（ワーカーペインに漏れる）、記録されるエラーも真因と無関係な「logging pipeline failed」になっていました。スキャンから実行までの間に対象リポジトリが削除・リネームされると発生します。
 - 実行用一時ディレクトリの準備は `prepare_run_tmp_dir` (`executor/mod.rs`) が行い、`remove_dir_all` の失敗を（`NotFound` を除き）エラーとして伝播したうえで、作成後に unix では `0o700` を設定します。旧実装の `let _ = remove_dir_all(...)` は削除失敗を握り潰して、消せなかったディレクトリをそのまま再利用していました。`temp_dir()` が共有の `/tmp` になる環境（Linux。macOS は `TMPDIR` がユーザーごと）では、他ユーザーが先に `/tmp/token-burn` を作っておくと sticky bit により削除が失敗する一方 `create_dir_all` は成功するため、他人の所有ディレクトリへワーカースクリプトやプロンプトを書き込んでしまいます。
+
+## 開発文書
+
+ビルドとテストの手順を変えたら[開発ガイド](docs/development.ja.md)も更新する。重要な設計判断は理由と見送った案を添えて `docs/adr/` に連番で記録し、`docs/adr/README.md` に番号、題名、状態、本文へのリンクを追加する。

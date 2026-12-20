@@ -48,7 +48,7 @@ Every command and option of `token-burn`. The [README](../README.md#usage) shows
 
 Keys: `↑↓` / `j` `k` to move, `Space` to toggle, `J` / `K` (or `Shift+↑↓`) to move a row and change the order, `a` / `n` to select all or none, `g` / `G` for top and bottom, `Enter` to run, `q` / `Esc` to cancel. The number shown on each selected row is the order workers will process it in, and rows that will resume an interrupted session are marked with `↻`. It needs a real terminal, so it errors out when stdin or stdout is redirected; combine it with `--dry-run` to review the plan without executing.
 
-Press `Tab` (or `Shift+Tab`) to switch to run settings. Use `↑↓` / `j` `k` to choose a field and `←→` / `+` `-` to change workers (at least 1), the usage stop threshold (1–100%), or dry-run mode. `Space` also toggles dry-run mode. Initial values come from CLI options and the configuration file; edits apply only to this run and do not rewrite the file.
+Press `Tab` (or `Shift` + `Tab`) to switch to run settings. Use `↑↓` / `j` `k` to choose a field and `←→` / `+` `-` to change workers (at least 1), the usage stop threshold (1–100%), or dry-run mode. `Space` also toggles dry-run mode. Initial values come from CLI options and the configuration file; edits apply only to this run and do not rewrite the file.
 
 In settings, `Tab` / `Enter` / `Esc` returns to the target list. Press `Enter` there to confirm; with dry-run enabled, the action reads `Preview` and only displays the plan. `q` / `Ctrl-C` cancels from either screen.
 

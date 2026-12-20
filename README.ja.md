@@ -38,23 +38,26 @@
 
 ## 機能
 
-- ai-usage から実際のリセット時刻を取得し、実行期限を自動管理します。週次枠・5 時間枠・最も近い枠を選べます。取得に失敗した場合の動作は、固定スケジュール・対象エージェントの除外・エラー終了から指定できます。
-- Claude Code、Codex CLI、任意のエージェントを並列実行できます。Claude と Codex には、無人実行と出力整形に必要なフラグを自動で付与します。
-- 分割 TUI のワーカー見出しに対象パスを表示します。モニターには、取得できたモデルと effort、連携時の使用率、CPU・メモリのグラフ、スワップ、ディスクの空き容量が並びます。
-- 実行中に `a` で対象ディレクトリを追加できます。`d` でデタッチしても処理は続き、`token-burn attach` で再接続できます。
-- `run -i` で対象と実行順を選び、ワーカー数・停止閾値・ドライランも変更してから実行できます。
-- `token-burn config` でエージェント、プロンプト、探索先、ai-usage 連携を編集し、保存前に検証します。
-- 複数の探索先から Git リポジトリを集め、最終変更が古い順に処理します。最近の処理をスキップする期間と、公開リポジトリを優先するかどうかを設定できます。
-- 複数アカウントの環境変数と履歴を分離できます。`dedup_scope` を使うと、アカウント間や同じプロバイダー内で処理済み履歴を共有できます。
-- 長い周期の利用枠が閾値に達したら後続タスクを停止し、短い周期の枠ならリセットまで一時停止します。連携時は手動リセット後の回復を確認して早めに再開でき、レート制限で中断した Claude Code セッションも次回の実行で引き継げます。
-- Claude と Codex の出力を整形し、ツール呼び出し、サブエージェント、使用トークン、コスト、エラーを表示します。ワーカー画面とタスクごとのログでは、Claude Code のフックからの案内と、完了・失敗・停止したバックグラウンドタスクの所要時間を確認できます（時間が報告された場合）。失敗理由は `errors.txt` にまとめます。実行計画とモニターのコマンド表示では、環境変数代入と認証オプションの値を伏せます。
+- **リセット時刻**: ai-usage から実際のリセット時刻を取得し、実行期限を自動管理します。週次枠・5 時間枠・最も近い枠を選べます。取得に失敗した場合の動作は、固定スケジュール・対象エージェントの除外・エラー終了から指定できます。
+- **並列実行**: Claude Code、Codex CLI、任意のエージェントを並列実行できます。Claude と Codex には、無人実行と出力整形に必要なフラグを自動で付与します。
+- **モニター**: 分割 TUI のワーカー見出しに対象パスを表示します。モニターには、取得できたモデルと effort、連携時の使用率、CPU・メモリのグラフ、スワップ、ディスクの空き容量が並びます。
+- **実行中の操作**: 実行中に `a` で対象ディレクトリを追加できます。`d` でデタッチしても処理は続き、`token-burn attach` で再接続できます。
+- **対話実行**: `run -i` で対象と実行順を選び、ワーカー数・停止閾値・ドライランも変更してから実行できます。
+- **設定**: `token-burn config` でエージェント、プロンプト、探索先、ai-usage 連携を編集し、保存前に検証します。
+- **リポジトリの選択**: 複数の探索先から Git リポジトリを集め、最終変更が古い順に処理します。最近の処理をスキップする期間と、公開リポジトリを優先するかどうかを設定できます。
+- **複数アカウント**: 複数アカウントの環境変数と履歴を分離できます。`dedup_scope` を使うと、アカウント間や同じプロバイダー内で処理済み履歴を共有できます。
+- **利用上限**: 長い周期の利用枠が閾値に達したら後続タスクを停止し、短い周期の枠ならリセットまで一時停止します。連携時は手動リセット後の回復を確認して早めに再開でき、レート制限で中断した Claude Code セッションも次回の実行で引き継げます。
+- **実行ログ**: Claude と Codex の出力を整形し、ツール呼び出し、サブエージェント、使用トークン、コスト、エラーを表示します。ワーカー画面とタスクごとのログでは、Claude Code のフックからの案内と、完了・失敗・停止したバックグラウンドタスクの所要時間を確認できます（時間が報告された場合）。失敗理由は `errors.txt` にまとめます。実行計画とモニターのコマンド表示では、環境変数代入と認証オプションの値を伏せます。
 
 ## 動作環境
 
+- macOS 版は Apple Silicon 搭載の Mac で動作します。
 - Windows は Windows 10 バージョン 1809 以降、または Windows 11 の x64 環境と [Git for Windows](https://gitforwindows.org/) が必要です。Windows Terminal や PowerShell から実行できます。Bash の探索先とパスの設定は [Windows での実行](docs/windows.ja.md) を参照してください。
 - Claude Code や Codex CLI など、実行するエージェントの CLI が必要です。
 - 探索設定に `username` を指定して GitHub のリポジトリ情報と可視性を取得する場合は、`gh` CLI も使います。
 - リセット時刻の自動取得と使用率の確認には [ai-usage](https://github.com/owayo/ai-usage) が必要です。固定スケジュールだけで使う場合は省略できます。
+
+ビルドとテストの手順は[開発ガイド](docs/development.ja.md)にあります。
 
 ## インストール
 
@@ -75,12 +78,12 @@ cargo install --git https://github.com/owayo/token-burn --locked
 
 ### GitHub Releases から
 
-[Releases](https://github.com/owayo/token-burn/releases/latest) から自分の環境のアーカイブを取得して展開し、`token-burn` を `PATH` の通った場所に置きます。各リリースには、取得したファイルを確かめるための `SHA256SUMS-<版>.txt` も添付しています。
+[Releases](https://github.com/owayo/token-burn/releases/latest) から自分の環境のアーカイブを取得して展開し、`token-burn` を `PATH` の通った場所に置きます。各リリースには、取得したファイルを確かめるための `SHA256SUMS-<バージョン>.txt` も添付しています。
 
 | プラットフォーム | ファイル |
 |---|---|
-| macOS (Apple Silicon) | `token-burn-<版>-aarch64-apple-darwin.tar.gz` |
-| Windows (x86_64) | `token-burn-<版>-x86_64-pc-windows-msvc.zip` |
+| macOS (Apple Silicon) | `token-burn-<バージョン>-aarch64-apple-darwin.tar.gz` |
+| Windows (x86_64) | `token-burn-<バージョン>-x86_64-pc-windows-msvc.zip` |
 
 macOS でブラウザから取得した場合は、実行の前に隔離属性を外します: `xattr -d com.apple.quarantine token-burn`。
 
@@ -218,35 +221,6 @@ timezone = "Asia/Tokyo"
 `.md` で終わるプロンプトの値は Markdown ファイルを読み込みます。相対パスの基準は設定ファイルのディレクトリです。優先順位は `[[targets]].prompt` > `[[agents]].prompt` > `[prompts].default` です。
 
 すべてのセクションと設定項目は [docs/configuration.ja.md](docs/configuration.ja.md) を参照してください。
-
-## 開発
-
-<!-- standard:dev:start -->
-[mise](https://mise.jdx.dev/) が必要です。ツールの版は `mise.toml` で固定しています。
-
-```bash
-make setup   # ツールチェーン (mise) と依存を取得する
-make ci      # CI と同じ検査 (書き換えない)
-```
-
-| コマンド | 説明 |
-|---|---|
-| `make setup` | ツールチェーン (mise) と依存を取得する |
-| `make build` | デバッグ版をビルドする |
-| `make release` | リリース版をビルドする |
-| `make run` | デバッグ版を実行する (引数は ARGS="...") |
-| `make test` | テストを実行する |
-| `make lint` | clippy を警告ゼロで通す |
-| `make fmt` | コードを整形する (書き換える) |
-| `make fmt-check` | 整形済みかを確かめる (書き換えない) |
-| `make check` | 整形と静的検査 (書き換えない) |
-| `make ci` | CI と同じ検査 (書き換えない) |
-| `make install` | リリース版を INSTALL_PATH (既定 /usr/local/bin) に入れる |
-| `make uninstall` | INSTALL_PATH から取り除く |
-| `make clean` | ビルド成果物を消す |
-
-`make` でターゲットの一覧を表示します。リリースは GitHub Actions で行います (**Actions → Release → Run workflow**)。
-<!-- standard:dev:end -->
 
 ## ライセンス
 

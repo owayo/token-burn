@@ -38,23 +38,26 @@ Connect [ai-usage](https://github.com/owayo/ai-usage) to automatically obtain ea
 
 ## Features
 
-- Automatically manage reset deadlines with ai-usage, using weekly, five-hour, or the nearest reset window. Choose a fixed-schedule fallback, skip the affected agent, or stop if reset data is unavailable.
-- Run Claude Code, Codex CLI, or a custom agent in parallel. Claude and Codex receive the flags needed for unattended execution and readable output.
-- Watch a native split-screen TUI with target paths in worker titles, model and effort values when available, account utilization, CPU and memory graphs, swap activity, and free disk space.
-- Add a directory to the running queue with `a`. Detach with `d` and reconnect with `token-burn attach`; execution continues while the screen is closed.
-- Choose targets and execution order with `run -i`. Change workers, the stop threshold, and dry-run mode before confirming the run.
-- Edit agents, prompts, scan sources, and ai-usage integration with `token-burn config`, including validation before saving.
-- Discover Git repositories across scan directories, process the least-recently-modified first, and skip recently processed targets. Public-first ordering is configurable.
-- Use multiple accounts with separate environments and history. `dedup_scope` can share processed-target history across accounts or providers.
-- Stop further tasks at a long-window usage limit, or pause until a short window resets. With ai-usage integration, confirmed recovery after a manual reset can resume the run early. Interrupted Claude Code sessions can continue on the next run.
-- Follow formatted Claude and Codex events, including tool calls, subagent activity, token usage, costs, and errors. The worker pane and per-task log show Claude Code hook notices and the reported duration of completed, failed, or stopped background tasks. Failure reasons are collected in `errors.txt`. Dry-run plans and monitor command displays redact environment assignments and credential options.
+- **Reset times**: Automatically manage reset deadlines with ai-usage, using weekly, five-hour, or the nearest reset window. Choose a fixed-schedule fallback, skip the affected agent, or stop if reset data is unavailable.
+- **Parallel agents**: Run Claude Code, Codex CLI, or a custom agent in parallel. Claude and Codex receive the flags needed for unattended execution and readable output.
+- **Live monitor**: Watch a native split-screen TUI with target paths in worker titles, model and effort values when available, account utilization, CPU and memory graphs, swap activity, and free disk space.
+- **Session controls**: Add a directory to the running queue with `a`. Detach with `d` and reconnect with `token-burn attach`; execution continues while the screen is closed.
+- **Interactive runs**: Choose targets and execution order with `run -i`. Change workers, the stop threshold, and dry-run mode before confirming the run.
+- **Configuration**: Edit agents, prompts, scan sources, and ai-usage integration with `token-burn config`, including validation before saving.
+- **Repository selection**: Discover Git repositories across scan directories, process the least-recently-modified first, and skip recently processed targets. Public-first ordering is configurable.
+- **Accounts**: Use multiple accounts with separate environments and history. `dedup_scope` can share processed-target history across accounts or providers.
+- **Usage limits**: Stop further tasks at a long-window usage limit, or pause until a short window resets. With ai-usage integration, confirmed recovery after a manual reset can resume the run early. Interrupted Claude Code sessions can continue on the next run.
+- **Logs**: Follow formatted Claude and Codex events, including tool calls, subagent activity, token usage, costs, and errors. The worker pane and per-task log show Claude Code hook notices and the reported duration of completed, failed, or stopped background tasks. Failure reasons are collected in `errors.txt`. Dry-run plans and monitor command displays redact environment assignments and credential options.
 
 ## Requirements
 
+- On macOS, use an Apple Silicon Mac.
 - On Windows: Windows 10 version 1809 or later, or Windows 11 (x64), and [Git for Windows](https://gitforwindows.org/). Run from Windows Terminal or PowerShell. See [Windows setup](docs/windows.md) for Bash detection and path settings.
 - The CLI for at least one agent, such as Claude Code or Codex CLI.
 - `gh` CLI for GitHub repository lookup and visibility detection when a scan uses `username`.
 - [ai-usage](https://github.com/owayo/ai-usage) for automatic reset times and usage checks. It is optional when using a fixed schedule.
+
+See the [development guide](docs/development.md) for build and test instructions.
 
 ## Installation
 
@@ -218,35 +221,6 @@ timezone = "Asia/Tokyo"
 Prompt values ending with `.md` load a Markdown file; relative paths are resolved from the config directory. Prompt priority is `[[targets]].prompt` > `[[agents]].prompt` > `[prompts].default`.
 
 All sections and options are described in [docs/configuration.md](docs/configuration.md).
-
-## Development
-
-<!-- standard:dev:start -->
-Requires [mise](https://mise.jdx.dev/). Tool versions are pinned in `mise.toml`.
-
-```bash
-make setup   # Install the toolchain (mise) and dependencies
-make ci      # Run the same checks as CI (no changes)
-```
-
-| Command | Description |
-|---|---|
-| `make setup` | Install the toolchain (mise) and dependencies |
-| `make build` | Build a debug binary |
-| `make release` | Build a release binary |
-| `make run` | Run the debug binary (arguments via ARGS="...") |
-| `make test` | Run the tests |
-| `make lint` | Run clippy with warnings as errors |
-| `make fmt` | Format the code (rewrites files) |
-| `make fmt-check` | Check the formatting (no changes) |
-| `make check` | Run fmt-check and lint (no changes) |
-| `make ci` | Run the same checks as CI (no changes) |
-| `make install` | Install the release binary to INSTALL_PATH (default /usr/local/bin) |
-| `make uninstall` | Remove the binary from INSTALL_PATH |
-| `make clean` | Remove build artifacts |
-
-Run `make` to list every target. Releases are published from GitHub Actions (**Actions → Release → Run workflow**).
-<!-- standard:dev:end -->
 
 ## License
 
