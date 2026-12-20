@@ -67,7 +67,7 @@ brew install owayo/token-burn/token-burn
 
 ### Cargo
 
-Rust 1.99 以上が必要です。
+Rust 1.100 以上が必要です。
 
 ```bash
 cargo install --git https://github.com/owayo/token-burn --locked
@@ -75,13 +75,12 @@ cargo install --git https://github.com/owayo/token-burn --locked
 
 ### GitHub Releases から
 
-[Releases](https://github.com/owayo/token-burn/releases/latest) から自分の環境のアーカイブを取得して展開し、`token-burn` を `PATH` の通った場所に置きます。各リリースには、取得したファイルを確かめるための `SHA256SUMS` も添付しています。
+[Releases](https://github.com/owayo/token-burn/releases/latest) から自分の環境のアーカイブを取得して展開し、`token-burn` を `PATH` の通った場所に置きます。各リリースには、取得したファイルを確かめるための `SHA256SUMS-<版>.txt` も添付しています。
 
 | プラットフォーム | ファイル |
 |---|---|
-| macOS (Intel) | `token-burn-x86_64-apple-darwin.tar.gz` |
-| macOS (Apple Silicon) | `token-burn-aarch64-apple-darwin.tar.gz` |
-| Windows (x86_64) | `token-burn-x86_64-pc-windows-msvc.zip` |
+| macOS (Apple Silicon) | `token-burn-<版>-aarch64-apple-darwin.tar.gz` |
+| Windows (x86_64) | `token-burn-<版>-x86_64-pc-windows-msvc.zip` |
 
 macOS でブラウザから取得した場合は、実行の前に隔離属性を外します: `xattr -d com.apple.quarantine token-burn`。
 

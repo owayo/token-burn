@@ -2,7 +2,7 @@
 name = "token-burn"
 version = "26.11.102"
 edition = "2024"
-rust-version = "1.99"
+rust-version = "1.100"
 description = "CLI tool to consume AI coding assistant tokens before weekly reset"
 license = "MIT"
 repository = "https://github.com/owayo/token-burn"

@@ -67,7 +67,7 @@ brew install owayo/token-burn/token-burn
 
 ### Cargo
 
-Requires Rust 1.99 or later.
+Requires Rust 1.100 or later.
 
 ```bash
 cargo install --git https://github.com/owayo/token-burn --locked
@@ -75,13 +75,12 @@ cargo install --git https://github.com/owayo/token-burn --locked
 
 ### From GitHub Releases
 
-Download the archive for your platform from [Releases](https://github.com/owayo/token-burn/releases/latest), extract it, and put `token-burn` on your `PATH`. Each release also includes `SHA256SUMS` for checking the downloads.
+Download the archive for your platform from [Releases](https://github.com/owayo/token-burn/releases/latest), extract it, and put `token-burn` on your `PATH`. Each release also includes `SHA256SUMS-<version>.txt` for checking the downloads.
 
 | Platform | Archive |
 |---|---|
-| macOS (Intel) | `token-burn-x86_64-apple-darwin.tar.gz` |
-| macOS (Apple Silicon) | `token-burn-aarch64-apple-darwin.tar.gz` |
-| Windows (x86_64) | `token-burn-x86_64-pc-windows-msvc.zip` |
+| macOS (Apple Silicon) | `token-burn-<version>-aarch64-apple-darwin.tar.gz` |
+| Windows (x86_64) | `token-burn-<version>-x86_64-pc-windows-msvc.zip` |
 
 On macOS, if you downloaded the archive with a browser, remove the quarantine attribute before running it: `xattr -d com.apple.quarantine token-burn`.
 

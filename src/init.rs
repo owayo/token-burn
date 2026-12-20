@@ -143,7 +143,7 @@ After completing bug fixes and test additions, update documentation to reflect a
 Fix any gaps, omissions, or inaccuracies in existing documentation.
 
 Target files:
-- `AGENTS.md` or `CLAUDE.md` — If one is a symlink to the other, only edit the real file (the symlink target). Do not edit both.
+- Update `AGENTS.md` when development steps, test commands, or project conventions change.
 - `README.md` and other README variants (e.g., `README.ja.md`)
 "#;
 
@@ -198,7 +198,7 @@ const DEFAULT_PROMPT_JA: &str = r#"このプロジェクトのコードベース
 ドキュメントに抜け・漏れ・誤りがあれば修正する。
 
 対象ファイル:
-- `AGENTS.md` または `CLAUDE.md` — 一方が他方へのシンボリックリンクの場合、実体ファイル（リンク先）のみを編集する。両方は編集しない。
+- 開発手順、テスト方法、プロジェクトの規約が変わったら、該当する `AGENTS.md` を更新する。
 - `README.md` およびその他の README（例: `README.ja.md`）
 "#;
 
@@ -309,6 +309,14 @@ mod tests {
             !DEFAULT_PROMPT_JA.trim().is_empty(),
             "日本語プロンプトが空であってはならない"
         );
+    }
+
+    #[test]
+    fn default_prompts_update_agents_only() {
+        for prompt in [DEFAULT_PROMPT, DEFAULT_PROMPT_JA] {
+            assert!(prompt.contains("`AGENTS.md`"));
+            assert!(!prompt.contains("CLAUDE.md"));
+        }
     }
 
     #[test]
