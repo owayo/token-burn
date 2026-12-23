@@ -1,8 +1,10 @@
 //! 設定ファイルを編集して保存する TUI。編集中の変更でエージェントを起動したりリポジトリを走査したりはしない。
 mod document;
 mod input;
+mod layout;
 mod schema;
 mod ui;
+mod values;
 
 #[cfg(test)]
 mod tests;

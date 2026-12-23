@@ -7,7 +7,9 @@ use std::path::{Path, PathBuf};
 use toml_edit::{Array, ArrayOfTables, DocumentMut, InlineTable, Item, Table, Value, value};
 
 use super::Page;
+use super::layout::{self, Step};
 use super::schema::{Field, Kind, Section};
+use super::values;
 
 const STARTER: &str = r#"# Edit with: token-burn config
 [settings]
@@ -94,40 +96,6 @@ impl Draft {
         }
     }
 
-    fn root_mut(&mut self, section: Section) -> Result<&mut Item> {
-        let item = self
-            .doc
-            .as_item_mut()
-            .get_mut(section.key())
-            .context("設定セクションがテーブルではありません")?;
-        if item.is_none() {
-            *item = if section.repeated() && section != Section::Profiles {
-                Item::ArrayOfTables(ArrayOfTables::new())
-            } else {
-                Item::Table(Table::new())
-            };
-        }
-        if section == Section::Profiles {
-            // `ai_usage = { ... }` のようにインラインで書いた親の中には、テーブルの配列
-            // （`[[ai_usage.profiles]]`）を置けない。置くと追加したプロファイルが保存されず
-            // に消えるので、インラインの配列にする。
-            let inline_parent = item.is_inline_table();
-            let item = item
-                .get_mut("profiles")
-                .context("ai_usage がテーブルではありません")?;
-            if item.is_none() {
-                *item = if inline_parent {
-                    Item::Value(Value::Array(Array::new()))
-                } else {
-                    Item::ArrayOfTables(ArrayOfTables::new())
-                };
-            }
-            Ok(item)
-        } else {
-            Ok(item)
-        }
-    }
-
     pub fn count(&self, section: Section) -> usize {
         self.root(section).map_or(0, |item| {
             item.as_array_of_tables()
@@ -143,15 +111,6 @@ impl Draft {
             item.get(index)
         } else {
             Some(item)
-        }
-    }
-
-    fn group_mut(&mut self, page: Page) -> Result<&mut Item> {
-        let item = self.root_mut(page.section)?;
-        if let Some(index) = page.index {
-            item.get_mut(index).context("編集対象がありません")
-        } else {
-            Ok(item)
         }
     }
 
@@ -216,17 +175,16 @@ impl Draft {
                 } else {
                     Vec::new()
                 };
-                let values = item
+                let lines = item
                     .and_then(Item::as_array)
                     .map(|array| {
                         array
                             .iter()
-                            .filter_map(Value::as_str)
-                            .map(str::to_string)
+                            .map(|value| shown(field.kind, &values::text(value)))
                             .collect()
                     })
                     .unwrap_or(defaults);
-                lines_text(&values)
+                lines_text(&lines)
             }
             Kind::Env => item
                 .and_then(Item::as_table_like)
@@ -234,17 +192,21 @@ impl Draft {
                     table
                         .iter()
                         .map(|(key, value)| {
-                            format!(
-                                "{} = {}",
-                                toml_edit::Key::new(key),
-                                toml_edit::Value::from(value.as_str().unwrap_or(""))
-                            )
+                            let value = match value.as_str() {
+                                Some(text) => values::string(&shown(field.kind, text)).to_string(),
+                                None => value
+                                    .clone()
+                                    .into_value()
+                                    .map(|value| values::text(&value))
+                                    .unwrap_or_default(),
+                            };
+                            format!("{} = {value}", toml_edit::Key::new(key))
                         })
                         .collect::<Vec<_>>()
                         .join("\n")
                 })
                 .unwrap_or_default(),
-            _ => item.and_then(Item::as_str).unwrap_or("").into(),
+            _ => shown(field.kind, item.and_then(Item::as_str).unwrap_or("")),
         })
     }
 
@@ -277,103 +239,62 @@ impl Draft {
             };
         }
         let text = self.input(page, field).unwrap_or_default();
+        let item = self.item(page, field.key);
+        // 必須なのに値が無く、読み込み側の既定値も無い。このままでは保存できないので、空欄や仮の値で
+        // 設定済みに見せない。
+        if item.is_none() && text.is_empty() {
+            return "未設定（必須）".into();
+        }
         match field.kind {
             Kind::Bool(_) => if text == "true" { "オン" } else { "オフ" }.into(),
-            Kind::Env => format!("{} 個の変数（Enter で編集）", text.lines().count()),
-            Kind::Lines if field.key == "command" => {
-                let item = self.item(page, field.key);
-                match item.and_then(Item::as_array) {
-                    Some(array) => crate::display::format_command(
-                        &array
-                            .iter()
-                            .filter_map(Value::as_str)
-                            .map(str::to_string)
-                            .collect::<Vec<_>>(),
-                    ),
-                    // 省略時に既定のコマンドを使うのは ai-usage の command だけ。エージェントの
-                    // command が配列でない（文字列で書いた等）ときに `ai-usage --json` と出ていた。
-                    None if page.section == Section::Usage && item.is_none() => {
-                        "ai-usage --json".into()
-                    }
-                    None => item
-                        .and_then(Item::as_str)
-                        .map_or_else(|| "未設定".into(), str::to_string),
-                }
+            Kind::Env => {
+                // 欄の行数で数えない。値が改行を含むこともある。
+                let count = item
+                    .and_then(Item::as_table_like)
+                    .map_or(0, |table| table.len());
+                format!("{count} 個の変数（Enter で編集）")
             }
+            Kind::Lines if field.key == "command" => match item.and_then(Item::as_array) {
+                Some(array) => crate::display::format_command(
+                    &array.iter().map(values::text).collect::<Vec<_>>(),
+                ),
+                // 省略時に既定のコマンドを使うのは ai-usage の command だけ。エージェントの
+                // command が配列でない（文字列で書いた等）ときに `ai-usage --json` と出ていた。
+                None if page.section == Section::Usage && item.is_none() => {
+                    "ai-usage --json".into()
+                }
+                None => item
+                    .and_then(Item::as_str)
+                    .map_or_else(|| "未設定".into(), str::to_string),
+            },
             _ => text.replace('\n', " / "),
         }
     }
 
     pub fn set(&mut self, page: Page, field: Field, text: Option<&str>) -> Result<()> {
-        let replacement = match text {
-            None => {
-                ensure!(field.optional, "必須項目は削除できません");
-                None
+        // 値が変わらなければ書かずに戻る。Enter だけ押したときも元の書式が保たれる。
+        let item = self.item(page, field.key);
+        let unchanged = match text {
+            Some(text) => {
+                item.is_some_and(|item| match field.kind {
+                    Kind::Number(..) => item.is_integer(),
+                    Kind::Bool(_) => item.is_bool(),
+                    Kind::Lines | Kind::Profiles => item.is_array(),
+                    Kind::Env => item.is_table_like(),
+                    _ => item.is_str(),
+                }) && text == self.input(page, field)?
             }
-            Some("") if field.optional => None,
-            Some(text) => Some(match field.kind {
-                Kind::Number(min, max, _) => {
-                    let number: i64 = text.trim().parse().context("整数を入力してください")?;
-                    ensure!(
-                        (min..=max).contains(&number),
-                        "{min}〜{max} の範囲で指定してください"
-                    );
-                    value(number)
-                }
-                Kind::Bool(_) => value(text.parse::<bool>()?),
-                Kind::Lines | Kind::Profiles => {
-                    let mut array = Array::new();
-                    for value in parse_lines(text)? {
-                        array.push(value);
-                    }
-                    ensure!(
-                        field.optional || !array.is_empty(),
-                        "1 つ以上の要素を指定してください"
-                    );
-                    Item::Value(Value::Array(array))
-                }
-                Kind::Env => {
-                    let variables: BTreeMap<String, String> =
-                        toml::from_str(text).map_err(|error| {
-                            anyhow::anyhow!(
-                                "環境変数は KEY = \"value\" の形式です: {}",
-                                error.message()
-                            )
-                        })?;
-                    let mut table = InlineTable::new();
-                    for (key, value) in variables {
-                        table.insert(&key, Value::from(value));
-                    }
-                    Item::Value(Value::InlineTable(table))
-                }
-                _ => {
-                    ensure!(
-                        field.optional || !text.trim().is_empty(),
-                        "空にはできません"
-                    );
-                    value(text)
-                }
-            }),
+            None => item.is_none(),
         };
-        // 値が変わらなければ代入せずに戻る。Enter だけ押したときも元の書式が保たれる。
-        if let Some(text) = text {
-            let typed = self
-                .item(page, field.key)
-                .is_some_and(|item| match field.kind {
-                    Kind::Number(..) => item.as_integer().is_some(),
-                    Kind::Bool(_) => item.as_bool().is_some(),
-                    Kind::Lines | Kind::Profiles => item
-                        .as_array()
-                        .is_some_and(|array| array.iter().all(|value| value.as_str().is_some())),
-                    Kind::Env => item.as_table_like().is_some_and(|table| {
-                        table.iter().all(|(_, value)| value.as_str().is_some())
-                    }),
-                    _ => item.as_str().is_some(),
-                });
-            if typed && text == self.input(page, field)? {
-                return Ok(());
-            }
-        } else if self.item(page, field.key).is_none() {
+        // 一覧は、値へ直す前に比べる。文字列でない要素も表記のまま欄に出すので、直してからでは、
+        // 開いて適用しただけで型が変わる（環境変数では、直すこと自体が失敗する）。空の必須項目は、
+        // 変えていなくても下の検査で知らせる。
+        let list = matches!(field.kind, Kind::Lines | Kind::Profiles | Kind::Env);
+        if unchanged && list && text.is_some_and(|text| !text.is_empty()) {
+            return Ok(());
+        }
+        let change = parse_change(field, text)?;
+        if unchanged {
             return Ok(());
         }
 
@@ -393,56 +314,20 @@ impl Draft {
                 "同じ参照名のプロファイルが既にあります"
             );
         }
-        let mut parts = field.key.split('.').peekable();
-        let mut item = self.group_mut(page)?;
-        while let Some(key) = parts.next() {
-            if parts.peek().is_none() {
-                let table = item
-                    .as_table_like_mut()
-                    .context("編集対象がテーブルではありません")?;
-                if let Some(mut replacement) = replacement {
-                    // 既存のキーに `insert` を使うと、キー側の書式（そのキーの上にあるコメント行・
-                    // 空行・字下げ）が作り直されて消える（toml_edit 0.25 の `Key::fmt`）。雛形の
-                    // 説明コメントが、値を 1 つ編集して保存しただけで消えていた。値を値で置き
-                    // 換えるときは値だけを差し替え、行末のコメント（値側の書式）も引き継ぐ。
-                    // サブテーブル（`[agents.env]`）を値に置き換えるときは書き直しが要るので
-                    // `insert` を使う。
-                    if table.get(key).is_some_and(Item::is_value)
-                        && let Some(slot) = table.get_mut(key)
-                    {
-                        if let (Some(old), Some(new)) =
-                            (slot.as_value(), replacement.as_value_mut())
-                        {
-                            *new.decor_mut() = old.decor().clone();
-                        }
-                        *slot = replacement;
-                    } else {
-                        table.insert(key, replacement);
-                    }
-                } else {
-                    table.remove(key);
+        let path = field_path(page, field.key);
+        match change {
+            Change::Clear => self.clear(&path)?,
+            Change::Value(value) => self.put(&path, value)?,
+            Change::Lines(lines) => match self.find(&path).and_then(Item::as_array_mut) {
+                Some(array) => {
+                    values::update_array(array, &lines, |text| shown(field.kind, text));
                 }
-                break;
-            }
-            if item.get(key).is_none() && replacement.is_none() {
-                return Ok(());
-            }
-            // インラインの親（`agents = [ { ... }, ]` の要素など）の中にテーブル（`[...]`）は
-            // 置けない。置くと文書を文字列にするときに toml_edit が panic するので、インラインの
-            // テーブルにする。
-            let inline_parent = item.is_inline_table();
-            item = item
-                .get_mut(key)
-                .context("入れ子の設定がテーブルではありません")?;
-            if item.is_none() {
-                *item = if inline_parent {
-                    Item::Value(Value::InlineTable(InlineTable::new()))
-                } else {
-                    let mut table = Table::new();
-                    table.set_implicit(true);
-                    Item::Table(table)
-                };
-            }
+                None => {
+                    let array = lines.iter().map(|line| values::string(line)).collect();
+                    self.put(&path, Value::Array(array))?;
+                }
+            },
+            Change::Variables(variables) => self.update_variables(&path, &variables)?,
         }
         if let (Some(old), Some(new)) = (old_name, text) {
             self.rename_references(&old, new);
@@ -450,27 +335,156 @@ impl Draft {
         Ok(())
     }
 
+    fn find(&mut self, path: &[Step]) -> Option<&mut Item> {
+        layout::find(self.doc.as_item_mut(), path)
+    }
+
+    /// `path` へ値を書く。途中の表が無ければ作る。
+    fn put(&mut self, path: &[Step], value: Value) -> Result<()> {
+        if let Some(item) = self.find(path) {
+            // 既存のキーに `insert` を使うと、キー側の書式（そのキーの上にあるコメント行・空行・
+            // 字下げ）が作り直されて消える（toml_edit 0.25 の `Key::fmt`）。雛形の説明コメントが、
+            // 値を 1 つ編集して保存しただけで消えていた。値だけを差し替え、行末のコメント（値側の
+            // 書式）も引き継ぐ。表で書かれた項目は書き直しが要るので、消してから書く。
+            if let Some(slot) = item.as_value_mut() {
+                values::replace(slot, value);
+                return Ok(());
+            }
+            self.clear(path)?;
+        }
+        let Some((Step::Key(key), parents)) = path.split_last() else {
+            bail!("編集対象がありません");
+        };
+        let added = self.create_tables(parents)?;
+        self.insert(parents, key, Item::Value(value))?;
+        if let Some(depth) = added {
+            layout::place_after_comments(&mut self.doc, &path[..depth])?;
+        }
+        Ok(())
+    }
+
+    /// `path` までの表のうち、無いものを作る。作ったときは、一番外側の表が何段目かを返す。
+    fn create_tables(&mut self, path: &[Step]) -> Result<Option<usize>> {
+        let mut added = None;
+        for depth in 1..=path.len() {
+            if self.find(&path[..depth]).is_some() {
+                continue;
+            }
+            let Some((Step::Key(key), parents)) = path[..depth].split_last() else {
+                bail!("編集対象がありません");
+            };
+            let mut table = Table::new();
+            // 入れ子の表は、中の値を解除したら見出しも残らないようにする。
+            table.set_implicit(depth > 1);
+            self.insert(parents, key, Item::Table(table))?;
+            added = added.or(Some(depth));
+        }
+        Ok(added)
+    }
+
+    /// `parents` の表へ、まだ無いキーを足す。
+    fn insert(&mut self, parents: &[Step], key: &str, item: Item) -> Result<()> {
+        let parent = self.find(parents).context("編集対象がありません")?;
+        if let Some(table) = parent.as_inline_table_mut() {
+            // インラインの親（`agents = [ { ... }, ]` の要素や `ai_usage = { ... }`）の中に、表
+            // （`[...]`）や表の配列（`[[...]]`）は置けない。置くと、文書を文字列にするときに
+            // toml_edit が panic するか、足した表が保存されずに消える。インラインの値に直して足す。
+            if let Ok(value) = item.into_value() {
+                values::insert_key(table, key, value);
+            }
+        } else {
+            parent
+                .as_table_mut()
+                .context("編集対象がテーブルではありません")?
+                .insert(key, item);
+        }
+        Ok(())
+    }
+
+    /// `path` の項目を消す。上にあるコメントは、次の行へ渡して残す。
+    fn clear(&mut self, mut path: &[Step]) -> Result<()> {
+        // 編集画面が作った入れ子の表は、中の値が無くなると見出しも書き出されない。見出しの上の
+        // コメントまで消えないよう、表ごと消す。
+        while let Some((_, parent)) = path.split_last()
+            && !parent.is_empty()
+            && self
+                .find(parent)
+                .and_then(Item::as_table_mut)
+                .is_some_and(|table| table.is_implicit() && table.len() == 1)
+        {
+            path = parent;
+        }
+        let missing = "削除する対象がありません";
+        self.find(path).context(missing)?;
+        let (last, parents) = path.split_last().context(missing)?;
+        match (last, self.find(parents)) {
+            (Step::Key(key), Some(Item::Value(Value::InlineTable(table)))) => {
+                values::remove_key(table, key);
+            }
+            (Step::Index(index), Some(Item::Value(Value::Array(array)))) => {
+                values::remove_element(array, *index);
+            }
+            _ => {
+                layout::hand_over_comments(&mut self.doc, path)?;
+                match (last, self.find(parents)) {
+                    (Step::Key(key), Some(Item::Table(table))) => {
+                        table.remove(key);
+                    }
+                    (Step::Index(index), Some(Item::ArrayOfTables(tables))) => {
+                        tables.remove(*index);
+                    }
+                    _ => bail!(missing),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// 環境変数を `variables` に合わせる。変わらない変数は、表記も並びも残す。
+    fn update_variables(
+        &mut self,
+        path: &[Step],
+        variables: &BTreeMap<String, String>,
+    ) -> Result<()> {
+        let Some(table) = self.find(path).and_then(|item| item.as_table_like()) else {
+            let mut table = InlineTable::new();
+            for (key, value) in variables {
+                table.insert(key, values::string(value));
+            }
+            return self.put(path, Value::InlineTable(table));
+        };
+        let current: BTreeMap<String, Option<String>> = table
+            .iter()
+            .map(|(key, item)| {
+                let text = item.as_str().map(|text| shown(Kind::Env, text));
+                (key.into(), text)
+            })
+            .collect();
+        let variable = |key: &str| [path, &[Step::Key(key.into())]].concat();
+        // 名前を変えただけの変数の説明が表の中に残るよう、足してから消す。
+        for (key, value) in variables {
+            if current.get(key).and_then(Option::as_ref) != Some(value) {
+                self.put(&variable(key), values::string(value))?;
+            }
+        }
+        for key in current.keys().filter(|key| !variables.contains_key(*key)) {
+            self.clear(&variable(key))?;
+        }
+        Ok(())
+    }
+
     fn rename_references(&mut self, old: &str, new: &str) {
         for index in 0..self.count(Section::Agents) {
-            if let Ok(agent) = self.group_mut(Page {
+            let agent = Page {
                 section: Section::Agents,
                 index: Some(index),
-            }) && let Some(values) = agent
-                // `Item::get_mut` は無いキーを作る（`ai_usage` を持たないエージェントに
-                // `ai_usage = {}` が書かれていた）。作らずに辿る。
-                .as_table_like_mut()
-                .and_then(|agent| agent.get_mut("ai_usage"))
-                .and_then(Item::as_table_like_mut)
-                .and_then(|usage| usage.get_mut("profiles"))
-                .and_then(Item::as_array_mut)
-            {
-                for item in values.iter_mut() {
-                    if item.as_str() == Some(old) {
-                        // 要素の前後の空白・改行（書式）は残す。
-                        let decor = item.decor().clone();
-                        *item = Value::from(new);
-                        *item.decor_mut() = decor;
-                    }
+            };
+            // `Item::get_mut` は無いキーを作る（`ai_usage` を持たないエージェントに `ai_usage = {}`
+            // が書かれていた）。`find` は作らずにたどる。
+            let path = field_path(agent, "ai_usage.profiles");
+            if let Some(names) = self.find(&path).and_then(Item::as_array_mut) {
+                for name in names.iter_mut().filter(|name| name.as_str() == Some(old)) {
+                    values::replace(name, values::string(new));
                 }
             }
         }
@@ -545,22 +559,33 @@ impl Draft {
             }
             _ => unreachable!(),
         }
-        let root = self.root_mut(section)?;
-        if let Some(array) = root.as_array_of_tables_mut() {
-            let index = array.len();
-            array.push(table);
-            Ok(index)
-        } else if let Some(array) = root.as_array_mut() {
-            let index = array.len();
-            array.push(table.into_inline_table());
-            Ok(index)
-        } else {
-            bail!("追加先がテーブルの配列ではありません")
+        let mut path = page_path(Page {
+            section,
+            index: None,
+        });
+        let mut added = None;
+        if let Some((Step::Key(key), parents)) = path.split_last() {
+            added = self.create_tables(parents)?;
+            if self.find(&path).is_none() {
+                self.insert(parents, key, Item::ArrayOfTables(ArrayOfTables::new()))?;
+            }
         }
+        let index = self.count(section);
+        match self.find(&path) {
+            Some(Item::ArrayOfTables(tables)) => tables.push(table),
+            Some(Item::Value(Value::Array(array))) => {
+                values::push_element(array, Value::InlineTable(table.into_inline_table()));
+            }
+            _ => bail!("追加先がテーブルの配列ではありません"),
+        }
+        path.push(Step::Index(index));
+        let depth = added.unwrap_or(path.len());
+        layout::place_after_comments(&mut self.doc, &path[..depth])?;
+        Ok(index)
     }
 
     pub fn remove(&mut self, page: Page) -> Result<()> {
-        let index = page.index.context("削除する対象がありません")?;
+        ensure!(page.index.is_some(), "削除する対象がありません");
         if page.section == Section::Profiles {
             let name = self.item(page, "name").and_then(Item::as_str).unwrap_or("");
             for index in 0..self.count(Section::Agents) {
@@ -579,15 +604,7 @@ impl Draft {
                 }
             }
         }
-        let root = self.root_mut(page.section)?;
-        if let Some(array) = root.as_array_of_tables_mut() {
-            array.remove(index);
-        } else if let Some(array) = root.as_array_mut() {
-            array.remove(index);
-        } else {
-            bail!("削除先がテーブルの配列ではありません");
-        }
-        Ok(())
+        self.clear(&page_path(page))
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -685,6 +702,84 @@ impl Draft {
     }
 }
 
+/// 欄の内容から決まる、文書への変更。
+enum Change {
+    Clear,
+    Value(Value),
+    Lines(Vec<String>),
+    Variables(BTreeMap<String, String>),
+}
+
+fn parse_change(field: Field, text: Option<&str>) -> Result<Change> {
+    let Some(text) = text else {
+        ensure!(field.optional, "必須項目は削除できません");
+        return Ok(Change::Clear);
+    };
+    if text.is_empty() && field.optional {
+        return Ok(Change::Clear);
+    }
+    Ok(match field.kind {
+        Kind::Number(min, max, _) => {
+            let number: i64 = text.trim().parse().context("整数を入力してください")?;
+            ensure!(
+                (min..=max).contains(&number),
+                "{min}〜{max} の範囲で指定してください"
+            );
+            Change::Value(number.into())
+        }
+        Kind::Bool(_) => Change::Value(text.parse::<bool>()?.into()),
+        Kind::Lines | Kind::Profiles => {
+            let lines = parse_lines(text)?;
+            ensure!(
+                field.optional || !lines.is_empty(),
+                "1 つ以上の要素を指定してください"
+            );
+            Change::Lines(lines)
+        }
+        Kind::Env => Change::Variables(toml::from_str(text).map_err(|error| {
+            anyhow::anyhow!("環境変数は KEY = \"value\" の形式です: {}", error.message())
+        })?),
+        _ => {
+            ensure!(
+                field.optional || !text.trim().is_empty(),
+                "空にはできません"
+            );
+            Change::Value(match field.kind {
+                // 本文は、改行をそのまま書いた方が読みやすい。
+                Kind::Prompt => text.into(),
+                _ => values::string(text),
+            })
+        }
+    })
+}
+
+/// 値の文字列を、欄に出す形にする。
+fn shown(kind: Kind, text: &str) -> String {
+    match kind {
+        // プロファイルの参照は、登録した名前と 1 文字も違わないことが要る。
+        Kind::Profiles => text.into(),
+        // CRLF の設定では、複数行文字列の改行が `\r\n` のまま値に入っている。`\r` を残すと、編集して
+        // 保存するたびに `\r` が 1 つずつ増える。
+        _ => text.replace("\r\n", "\n"),
+    }
+}
+
+/// ページが表す表の位置。
+fn page_path(page: Page) -> Vec<Step> {
+    let mut path = vec![Step::Key(page.section.key().into())];
+    if page.section == Section::Profiles {
+        path.push(Step::Key("profiles".into()));
+    }
+    path.extend(page.index.map(Step::Index));
+    path
+}
+
+fn field_path(page: Page, key: &str) -> Vec<Step> {
+    let mut path = page_path(page);
+    path.extend(key.split('.').map(|key| Step::Key(key.into())));
+    path
+}
+
 fn read_optional(path: &Path) -> Result<Option<String>> {
     match fs::read_to_string(path) {
         Ok(content) => Ok(Some(content)),
@@ -731,8 +826,10 @@ fn preview(key: &str, value: &toml::Value) -> String {
                 crate::display::format_command(
                     &values
                         .iter()
-                        .filter_map(toml::Value::as_str)
-                        .map(str::to_string)
+                        .map(|value| match value.as_str() {
+                            Some(text) => text.to_string(),
+                            None => value.to_string(),
+                        })
                         .collect::<Vec<_>>(),
                 )
             })

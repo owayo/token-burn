@@ -52,6 +52,8 @@ impl Section {
 pub(super) enum Kind {
     Text,
     Prompt,
+    /// 下限・上限と、省略したときに読み込み側（`src/config.rs`）が使う値。既定値が無ければ空にする。
+    /// 空の必須項目は「未設定（必須）」と表示する。仮の値を書くと、設定済みに見えてしまう。
     Number(i64, i64, &'static str),
     Bool(bool),
     Choice(&'static [(&'static str, &'static str)], &'static str),
@@ -118,7 +120,7 @@ pub(super) fn fields(section: Section) -> Vec<Field> {
                 "parallelism",
                 "並列ワーカー数",
                 "同時に処理するプロジェクト数。1 以上。",
-                Number(1, i64::MAX, "3"),
+                Number(1, i64::MAX, ""),
                 false,
             ),
             (

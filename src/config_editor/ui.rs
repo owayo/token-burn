@@ -193,11 +193,9 @@ fn draw_dialog(frame: &mut Frame, dialog: &Dialog, notice: &str) {
             let scroll_y = row
                 .saturating_sub(body.height.saturating_sub(1) as usize)
                 .min(u16::MAX as usize) as u16;
-            let scroll_x = col
-                .saturating_sub(body.width.saturating_sub(1) as usize)
-                .min(u16::MAX as usize) as u16;
+            let scroll_x = input.scroll(body.width.into()).min(u16::MAX as usize) as u16;
             frame.render_widget(
-                Paragraph::new(clean(&input.text)).scroll((scroll_y, scroll_x)),
+                Paragraph::new(input.shown()).scroll((scroll_y, scroll_x)),
                 body,
             );
             frame.set_cursor_position((

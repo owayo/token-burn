@@ -1,4 +1,6 @@
+use ratatui::buffer::CellWidth;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::{style::Style, text::Line};
 
 /// UTF-8 のバイト位置で持つカーソル付きの入力欄。移動と削除は常に文字の境界に留まる。
 pub(super) struct TextInput {
@@ -21,12 +23,31 @@ impl TextInput {
         self.cursor += clean.len();
     }
 
+    /// 欄に描く文字列。
+    pub fn shown(&self) -> String {
+        shown(&self.text)
+    }
+
+    /// カーソルの行と桁。描かれる文字列の上で数える。
     pub fn position(&self) -> (usize, usize) {
-        let before = &self.text[..self.cursor];
+        let before = shown(&self.text[..self.cursor]);
         (
             before.bytes().filter(|byte| *byte == b'\n').count(),
-            unicode_width::UnicodeWidthStr::width(before.rsplit('\n').next().unwrap_or("")),
+            cell_widths(last_line(&before)).sum(),
         )
+    }
+
+    /// 幅 `width` の欄にカーソルが収まるまで、横へ送る桁数。
+    ///
+    /// 全角の途中から描こうとすると、ratatui はその文字を丸ごと描く。行全体が 1 桁右へずれて
+    /// カーソルと合わなくなるので、文字の境目まで送る。
+    pub fn scroll(&self, width: usize) -> usize {
+        let before = shown(&self.text[..self.cursor]);
+        let (_, column) = self.position();
+        let hidden = column.saturating_sub(width.saturating_sub(1));
+        cell_widths(last_line(&before)).fold(0, |scrolled, cells| {
+            scrolled + if scrolled < hidden { cells } else { 0 }
+        })
     }
 
     pub fn key(&mut self, key: KeyEvent) {
@@ -107,4 +128,26 @@ impl TextInput {
             start += line.len() + 1;
         }
     }
+}
+
+/// タブは空白 1 つで見せ、ほかの制御文字は落とす。ratatui は制御文字をどれも描かないので、タブを
+/// そのまま渡すと前後の文字がつながって見える。
+fn shown(text: &str) -> String {
+    text.chars()
+        .map(|ch| if ch == '\t' { ' ' } else { ch })
+        .filter(|ch| !ch.is_control() || *ch == '\n')
+        .collect()
+}
+
+fn last_line(text: &str) -> &str {
+    text.rsplit('\n').next().unwrap_or("")
+}
+
+/// ratatui が描くときと同じ区切り方・数え方で、1 文字ごとの桁数を返す。
+fn cell_widths(line: &str) -> impl Iterator<Item = usize> {
+    Line::raw(line)
+        .styled_graphemes(Style::default())
+        .map(|grapheme| grapheme.symbol.cell_width().into())
+        .collect::<Vec<usize>>()
+        .into_iter()
 }
