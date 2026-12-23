@@ -35,7 +35,7 @@ const HEARTBEAT_COMMAND_WIDTH: usize = 60;
 /// `aggregated_output` を含む JSON 行を書いている途中に標準エラーの書き込みが割り込むと、
 /// 壊れた JSON 行がこの経路へ落ちる。素通しすると数百 KB がペインへ流れ、累積 diff と
 /// 同じ問題が戻ってくる。通常の警告やエラー（長くても 1〜2KB）は切らない長さにする。
-/// 全体は生ログ（`--raw-output`）に残る。
+/// 1 行の入力から出す分の全体に掛ける。全体は生ログ（`--raw-output`）に残る。
 const PASSTHROUGH_MAX_CHARS: usize = 2_000;
 
 /// item のどの段階のイベントか（`item.started` / `item.updated` / `item.completed`）。
@@ -264,11 +264,16 @@ fn write_lines(out: &mut impl Write, lines: &[String]) -> io::Result<()> {
 
 /// JSON のイベントとして解釈できない行は、制御文字だけ除いてそのまま出す
 /// （極端に長い行だけは切り詰める。[`PASSTHROUGH_MAX_CHARS`] を参照）。
+///
+/// 行の中の CR（`sanitize` が改行に置き換える）は、進捗を同じ行へ上書きする表示なので、端末で最後に
+/// 見える内容だけを出す。上書きの 1 回ごとに 1 行出すと、上限が効かずにペインが埋まる。
 fn passthrough(text: &str) -> Vec<String> {
     sanitize(text)
-        .split('\n')
-        .filter(|line| !line.trim().is_empty())
-        .map(|line| cap_passthrough(line.trim_end()))
+        .rsplit('\n')
+        .map(str::trim_end)
+        .find(|line| !line.is_empty())
+        .map(cap_passthrough)
+        .into_iter()
         .collect()
 }
 

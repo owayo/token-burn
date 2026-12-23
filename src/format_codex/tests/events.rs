@@ -632,6 +632,29 @@ fn a_corrupted_giant_event_is_not_dumped_whole() {
 }
 
 #[test]
+fn progress_overwritten_with_carriage_returns_shows_only_its_last_state() {
+    // CR を行の区切りとみなして全部出していたので、上書きを繰り返す進捗表示（改行が無く 1 行で
+    // 届く）が、上限の 2,000 文字を超えて数百 KB のままペインへ流れていた。
+    let progress: String = (0..=2_000)
+        .map(|step| format!("Downloading {step}/2000 {}\r", "#".repeat(280)))
+        .collect();
+    assert_eq!(
+        render(&[&format!("{progress}done")]),
+        "done\n",
+        "{} bytes",
+        progress.len()
+    );
+    // 行を消して終わる進捗では、最後に見えていた内容を出す。
+    assert_eq!(render(&["10%\rerror: failed\r   \r"]), "error: failed\n");
+    // 最後の断片にも上限が掛かる。
+    let shown = render(&[&format!("10%\r{}", "z".repeat(5_000))]);
+    assert_eq!(
+        shown,
+        format!("{}\u{2026} (+3,000 chars)\n", "z".repeat(2_000))
+    );
+}
+
+#[test]
 fn ordinary_long_stderr_lines_are_not_truncated() {
     let line = format!(
         "ERROR: unexpected status 400 Bad Request: {}",
