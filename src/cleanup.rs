@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use chrono::{Local, NaiveDateTime};
+use chrono::{DateTime, Local, NaiveDateTime};
 use colored::Colorize;
 use fs2::FileExt;
 use std::path::{Path, PathBuf};
@@ -16,13 +16,22 @@ fn parse_dir_timestamp(name: &str) -> Option<NaiveDateTime> {
     NaiveDateTime::parse_from_str(&name[..15], "%Y%m%d_%H%M%S").ok()
 }
 
-/// [`cleanup_old_reports`] の結果。
+/// 切り離された実行が終わった時刻。runner は画面の変化と終了を `snapshot.json` に書くので、
+/// 終わった実行ではその更新時刻が終了時刻になる。このファイルが無い実行では `None`。
+fn finished_at(report: &Path) -> Option<NaiveDateTime> {
+    let snapshot = std::fs::metadata(report.join(".runtime/snapshot.json")).ok()?;
+    Some(DateTime::<Local>::from(snapshot.modified().ok()?).naive_local())
+}
+
+/// [`cleanup_old_reports`] と [`preview_old_reports`] の結果。
 #[derive(Debug, Default)]
 pub struct CleanupReport {
-    /// 削除したディレクトリ。
+    /// 削除したディレクトリ。`preview` なら、削除の対象になるディレクトリ。
     pub deleted: Vec<PathBuf>,
     /// 削除できなかったもの（パスと理由を含む 1 行の説明）。
     pub failures: Vec<String>,
+    /// 調べただけで、何も削除していない。
+    pub preview: bool,
 }
 
 /// `report_dir` から `max_age` より古いレポートディレクトリを削除する。
@@ -32,6 +41,15 @@ pub struct CleanupReport {
 /// 消せないディレクトリが 1 つあるだけで、それより後の古いログが永久に消えなかった。
 /// `report_dir` 自体を読めない場合はエラーを返す（何も調べられない）。
 pub fn cleanup_old_reports(report_dir: &Path, max_age: &str) -> Result<CleanupReport> {
+    sweep(report_dir, max_age, false)
+}
+
+/// [`cleanup_old_reports`] が削除するものを、何も削除せずに調べる（`clean --dry-run`）。
+pub fn preview_old_reports(report_dir: &Path, max_age: &str) -> Result<CleanupReport> {
+    sweep(report_dir, max_age, true)
+}
+
+fn sweep(report_dir: &Path, max_age: &str, preview: bool) -> Result<CleanupReport> {
     let duration = parse_duration(max_age)?;
     let cutoff = Local::now()
         .naive_local()
@@ -40,13 +58,21 @@ pub fn cleanup_old_reports(report_dir: &Path, max_age: &str) -> Result<CleanupRe
 
     let entries = match std::fs::read_dir(report_dir) {
         Ok(entries) => entries,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(CleanupReport::default()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(CleanupReport {
+                preview,
+                ..Default::default()
+            });
+        }
         Err(e) => {
             return Err(e).with_context(|| format!("failed to read {}", report_dir.display()));
         }
     };
 
-    let mut report = CleanupReport::default();
+    let mut report = CleanupReport {
+        preview,
+        ..Default::default()
+    };
 
     for entry in entries {
         let entry = match entry {
@@ -75,7 +101,9 @@ pub fn cleanup_old_reports(report_dir: &Path, max_age: &str) -> Result<CleanupRe
             continue; // 解析できない名前は安全にスキップ
         };
 
-        if ts < cutoff {
+        // 名前の時刻は実行の開始時刻。それだけで古さを決めると、`cleanup_after` より長く続いた
+        // 実行のログが、終わった直後の自動クリーンアップで消える。
+        if ts < cutoff && finished_at(&path).is_none_or(|finished| finished < cutoff) {
             // 削除が終わるまでセッションのロックを持ち続け、動作中の切り離された実行を消さない。
             let _session_lock = match std::fs::OpenOptions::new()
                 .read(true)
@@ -102,7 +130,12 @@ pub fn cleanup_old_reports(report_dir: &Path, max_age: &str) -> Result<CleanupRe
                     continue;
                 }
             };
-            match std::fs::remove_dir_all(&path) {
+            let removed = if preview {
+                Ok(())
+            } else {
+                std::fs::remove_dir_all(&path)
+            };
+            match removed {
                 Ok(()) => report.deleted.push(path),
                 Err(e) => report
                     .failures
@@ -117,6 +150,11 @@ pub fn cleanup_old_reports(report_dir: &Path, max_age: &str) -> Result<CleanupRe
 /// クリーンアップ結果を表示する。削除できなかったものは stderr に警告する。
 pub fn print_cleanup_result(report: &CleanupReport) {
     let deleted = &report.deleted;
+    let (summary, item) = if report.preview {
+        ("Would clean up:".yellow().bold(), "Would remove:".dimmed())
+    } else {
+        ("Cleaned up:".green().bold(), "Removed:".dimmed())
+    };
     if deleted.is_empty() {
         // 消せなかったものがあるのに「片付けるものは無い」とは言わない。
         if report.failures.is_empty() {
@@ -125,7 +163,7 @@ pub fn print_cleanup_result(report: &CleanupReport) {
     } else {
         println!(
             "{} {} report {}",
-            "Cleaned up:".green().bold(),
+            summary,
             deleted.len(),
             if deleted.len() == 1 {
                 "directory"
@@ -136,7 +174,7 @@ pub fn print_cleanup_result(report: &CleanupReport) {
         for path in deleted {
             println!(
                 "  {} {}",
-                "Removed:".dimmed(),
+                item,
                 path.file_name()
                     .map(|n| n.to_string_lossy().to_string())
                     .unwrap_or_default()
@@ -199,6 +237,54 @@ mod tests {
         assert!(!old_dir.exists());
         assert!(new_dir.exists());
         assert!(skip_dir.exists());
+    }
+
+    /// `clean --dry-run` は、削除するものを挙げるだけで何も消さない。
+    #[test]
+    fn preview_lists_the_same_directories_without_removing_them() {
+        let tmp = TempDir::new().unwrap();
+        let base = tmp.path();
+        let old_dir = base.join("20200101_000000_claude");
+        fs::create_dir(&old_dir).unwrap();
+        fs::write(old_dir.join("log.txt"), "old").unwrap();
+        fs::create_dir(base.join("20990101_000000_codex")).unwrap();
+
+        let preview = preview_old_reports(base, "1d").unwrap();
+        assert!(preview.preview);
+        assert_eq!(preview.deleted, std::slice::from_ref(&old_dir));
+        assert!(preview.failures.is_empty());
+        assert_eq!(fs::read_to_string(old_dir.join("log.txt")).unwrap(), "old");
+
+        let report = cleanup_old_reports(base, "1d").unwrap();
+        assert!(!report.preview);
+        assert_eq!(report.deleted, preview.deleted);
+        assert!(!old_dir.exists());
+    }
+
+    /// `cleanup_after` より長く続いた実行のログを、終わった直後に消さない。
+    #[test]
+    fn a_run_is_as_old_as_its_end_not_its_start() {
+        let tmp = TempDir::new().unwrap();
+        let long_run = tmp.path().join("20200101_000000_claude");
+        fs::create_dir_all(long_run.join(".runtime")).unwrap();
+        let snapshot = fs::File::create(long_run.join(".runtime/snapshot.json")).unwrap();
+        assert!(
+            cleanup_old_reports(tmp.path(), "1d")
+                .unwrap()
+                .deleted
+                .is_empty()
+        );
+        assert!(long_run.exists());
+
+        // 終わってから `cleanup_after` を過ぎれば消える。
+        let two_days = std::time::Duration::from_secs(2 * 86_400);
+        snapshot
+            .set_modified(std::time::SystemTime::now() - two_days)
+            .unwrap();
+        assert_eq!(
+            cleanup_old_reports(tmp.path(), "1d").unwrap().deleted,
+            [long_run]
+        );
     }
 
     #[test]

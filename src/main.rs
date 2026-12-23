@@ -459,6 +459,10 @@ async fn main() -> Result<()> {
 
     if let Commands::Init { force } = command {
         let config_path = cli.config.unwrap_or_else(config::default_config_path);
+        if cli.dry_run {
+            init::preview(&config_path, force);
+            return Ok(());
+        }
         return init::run_init(&config_path, force);
     }
 
@@ -628,7 +632,7 @@ async fn main() -> Result<()> {
             .await?;
         }
         Commands::Clean { older_than } => {
-            run_clean(&config, older_than)?;
+            run_clean(&config, older_than, dry_run)?;
         }
         Commands::Mark { .. } => unreachable!(),
         Commands::Init { .. } => unreachable!(),
@@ -1050,20 +1054,25 @@ async fn run(opts: RunOptions) -> Result<()> {
     Ok(())
 }
 
-fn run_clean(config: &config::Config, older_than: Option<String>) -> Result<()> {
+fn run_clean(config: &config::Config, older_than: Option<String>, dry_run: bool) -> Result<()> {
     let report_dir = resolve_report_dir(&config.settings);
     let max_age = older_than
         .as_deref()
         .or(config.settings.cleanup_after.as_deref())
         .unwrap_or("7d");
-    let report = cleanup::cleanup_old_reports(&report_dir, max_age)?;
+    let report = if dry_run {
+        cleanup::preview_old_reports(&report_dir, max_age)?
+    } else {
+        cleanup::cleanup_old_reports(&report_dir, max_age)?
+    };
     cleanup::print_cleanup_result(&report);
     // 消せなかったものがあれば、消せるものを消したうえで失敗として終わる。警告だけで
     // 終了コード 0 にすると、スクリプトや cron から呼んだときに全部片付いたのと区別できない。
     let failed = report.failures.len();
     if failed > 0 {
         anyhow::bail!(
-            "could not remove {failed} old report {} in {} (see the warnings above)",
+            "could not {} {failed} old report {} in {} (see the warnings above)",
+            if dry_run { "check" } else { "remove" },
             if failed == 1 {
                 "directory"
             } else {
@@ -2525,6 +2534,21 @@ mod tests {
         assert_eq!(skipped.total, 0);
     }
 
+    /// `--dry-run` は全コマンド共通のオプションなので、`clean` でも何も消さない。
+    #[test]
+    fn clean_with_dry_run_removes_nothing() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let old = tmp.path().join("20200101_000000_a");
+        std::fs::create_dir(&old).unwrap();
+        let mut conf = dedup_test_config(&[("a", None)], None);
+        conf.settings.report_dir = Some(tmp.path().to_string_lossy().into_owned());
+
+        run_clean(&conf, Some("1d".to_string()), true).unwrap();
+        assert!(old.exists());
+        run_clean(&conf, Some("1d".to_string()), false).unwrap();
+        assert!(!old.exists());
+    }
+
     /// `clean` は消せるものを消したうえで、消せなかったものがあれば失敗で終わる。
     /// 警告だけで終了コード 0 にすると、全部片付いたのと区別できない。
     #[cfg(unix)]
@@ -2550,7 +2574,7 @@ mod tests {
         let mut conf = dedup_test_config(&[("a", None)], None);
         conf.settings.report_dir = Some(tmp.path().to_string_lossy().into_owned());
 
-        let result = run_clean(&conf, Some("1d".to_string()));
+        let result = run_clean(&conf, Some("1d".to_string()), false);
         std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
 
         let error = result.expect_err("消せなかったものがあれば失敗で終わる");

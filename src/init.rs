@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use colored::Colorize;
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 const DEFAULT_CONFIG: &str = r#"[settings]
 parallelism = 3                    # 並列実行数
@@ -202,20 +202,48 @@ const DEFAULT_PROMPT_JA: &str = r#"このプロジェクトのコードベース
 - `README.md` およびその他の README（例: `README.ja.md`）
 "#;
 
+/// 雛形のプロンプトを置くディレクトリ。
+///
+/// 設定ファイルがシンボリックリンクなら、読み込む側（`Config::parse`）は `prompts/` を実体の
+/// 隣で探す。リンクの置き場所に作ると、雛形のプロンプトを読めない。
+fn prompts_dir(config_path: &Path) -> PathBuf {
+    config_path
+        .canonicalize()
+        .unwrap_or_else(|_| config_path.to_path_buf())
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join("prompts")
+}
+
+/// `init` が書くファイルとその内容。
+fn files(config_path: &Path) -> [(PathBuf, &'static str); 3] {
+    let prompts = prompts_dir(config_path);
+    [
+        (config_path.to_path_buf(), DEFAULT_CONFIG),
+        (prompts.join("default.md"), DEFAULT_PROMPT),
+        (prompts.join("default.ja.md"), DEFAULT_PROMPT_JA),
+    ]
+}
+
+/// [`run_init`] が書くファイルを、何も書かずに表示する（`init --dry-run`）。
+pub fn preview(config_path: &Path, force: bool) {
+    for (path, _) in files(config_path) {
+        let action = match (path.exists(), force) {
+            (false, _) => "Would create:",
+            (true, true) => "Would overwrite:",
+            (true, false) => "Would ask before overwriting:",
+        };
+        println!("{} {}", action.yellow().bold(), path.display());
+    }
+}
+
 pub fn run_init(config_path: &Path, force: bool) -> Result<()> {
-    let config_dir = config_path.parent().unwrap_or_else(|| Path::new("."));
-    let prompts_dir = config_dir.join("prompts");
-
-    std::fs::create_dir_all(&prompts_dir)
-        .with_context(|| format!("Failed to create directory: {}", prompts_dir.display()))?;
-
-    write_file(config_path, DEFAULT_CONFIG, force)?;
-
-    let prompt_path = prompts_dir.join("default.md");
-    write_file(&prompt_path, DEFAULT_PROMPT, force)?;
-
-    let prompt_ja_path = prompts_dir.join("default.ja.md");
-    write_file(&prompt_ja_path, DEFAULT_PROMPT_JA, force)?;
+    let prompts = prompts_dir(config_path);
+    std::fs::create_dir_all(&prompts)
+        .with_context(|| format!("Failed to create directory: {}", prompts.display()))?;
+    for (path, content) in files(config_path) {
+        write_file(&path, content, force)?;
+    }
 
     println!();
     println!(
@@ -331,6 +359,29 @@ mod tests {
         assert!(
             content.contains("[settings]"),
             "force=true では上書きされるべき"
+        );
+    }
+
+    /// リンク先の設定を読んだときに `prompts/default.md` が見つかる場所へ書く。
+    #[cfg(unix)]
+    #[test]
+    fn run_init_writes_prompts_next_to_the_linked_config() {
+        let tmp = TempDir::new().unwrap();
+        let (real, link) = (tmp.path().join("dotfiles"), tmp.path().join("config"));
+        std::fs::create_dir_all(&real).unwrap();
+        std::fs::create_dir_all(&link).unwrap();
+        std::fs::write(real.join("token-burn.toml"), "").unwrap();
+        let config_path = link.join("config.toml");
+        std::os::unix::fs::symlink(real.join("token-burn.toml"), &config_path).unwrap();
+
+        run_init(&config_path, true).unwrap();
+
+        assert!(config_path.is_symlink(), "リンクを実ファイルで置き換えない");
+        assert!(!link.join("prompts").exists());
+        let config = crate::config::Config::load(&config_path).unwrap();
+        assert_eq!(
+            config.resolve_prompt(&config.prompts.default).unwrap(),
+            DEFAULT_PROMPT.trim()
         );
     }
 }
