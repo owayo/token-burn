@@ -270,10 +270,19 @@ fn worker_snapshots(workers: &[Worker], session: &Session) -> Vec<super::Panel> 
         .collect()
 }
 
-fn cleanup_run_files(directory: &Path) {
-    // プロンプトと実行スクリプトは動作中だけ必要なので、完了後に削除する。
+/// 動作中だけ要るファイル（プロンプト・実行スクリプト・env の値を含むもの）を消す。
+///
+/// `session.json` は終わった実行への再接続（`attach`）でも読むので残し、env の値を前置きした
+/// ai-usage のコマンドだけを外す。
+pub(crate) fn cleanup_run_files(directory: &Path) {
     for name in ["tasks", "queue"] {
         let _ = fs::remove_dir_all(directory.join(name));
+    }
+    let session_path = directory.join("session.json");
+    if let Ok(mut session) = read_json::<Session>(&session_path)
+        && session.monitor.ai_usage.take().is_some()
+    {
+        let _ = atomic_json(&session_path, &session);
     }
     let Ok(entries) = fs::read_dir(directory) else {
         return;
@@ -283,6 +292,7 @@ fn cleanup_run_files(directory: &Path) {
         if name.starts_with("prompt-")
             || name == "resume-prompt.txt"
             || name == "append.json"
+            || name == "monitor.json"
             || name == "add-lease.json"
             || name.starts_with("worker-")
         {
@@ -392,6 +402,67 @@ mod tests {
         fs::create_dir(directory.join("monitor.json")).unwrap();
         assert!(supervise(directory, &session).await.is_err());
         assert!(!directory.join("start").exists());
+    }
+
+    /// 終わった実行に env の値を残さない。`session.json` は再接続で読むので、値を含む
+    /// コマンドだけを外して残す。
+    #[test]
+    fn finished_runs_keep_no_environment_values() {
+        let temporary = tempfile::tempdir().unwrap();
+        let directory = temporary.path();
+        let secret = "secret-value";
+        let command = |args: &str| format!("TOKEN='{secret}' 'ai-usage' {args}");
+        let mut session = test_session(directory);
+        session.targets = vec!["/work/first".into()];
+        session.monitor.ai_usage = Some(crate::monitor::AiUsageCommands {
+            refresh: command("'--json'"),
+            statusline: command("'--statusline'"),
+            disk: command("'--disk' '--json'"),
+            live: command("'--json' '--refresh'"),
+            profile: "Work".into(),
+            provider: "claude".into(),
+            cache_file: directory.join("ai-usage-cache.json"),
+        });
+        atomic_json(&directory.join("session.json"), &session).unwrap();
+        session
+            .monitor
+            .write(&directory.join("monitor.json"))
+            .unwrap();
+        for name in ["tasks", "queue", "markers"] {
+            fs::create_dir(directory.join(name)).unwrap();
+        }
+        for name in [
+            "append.json",
+            "add-lease.json",
+            "prompt-1.txt",
+            "resume-prompt.txt",
+            "worker-0.sh",
+            "tasks/task-0001.sh",
+            "queue/pending-0001",
+        ] {
+            fs::write(directory.join(name), secret).unwrap();
+        }
+        for name in ["runner.log", "snapshot.json", "markers/done-1"] {
+            fs::write(directory.join(name), "{}").unwrap();
+        }
+
+        cleanup_run_files(directory);
+
+        let mut left: Vec<String> = fs::read_dir(directory)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        left.sort();
+        assert_eq!(
+            left,
+            ["markers", "runner.log", "session.json", "snapshot.json"]
+        );
+        let text = fs::read_to_string(directory.join("session.json")).unwrap();
+        assert!(!text.contains(secret), "{text}");
+        let kept: Session = read_json(&directory.join("session.json")).unwrap();
+        assert_eq!(kept.targets, session.targets);
+        assert_eq!(kept.monitor.ai_usage, None);
+        assert_eq!(kept.monitor.report_dir, session.monitor.report_dir);
     }
 
     #[test]

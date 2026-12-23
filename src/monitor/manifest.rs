@@ -1,9 +1,10 @@
 //! モニターの起動情報。
 //!
-//! `execute_plan` が実行用の一時ディレクトリへ書き、tmux のモニターペインで動く
-//! `token-burn monitor` が読む。引数で渡さないのは、ai-usage のコマンド列（env の前置きと
-//! クォート済みのシェル文字列）を tmux の shell-command へもう一段埋め込むと、クォートが
-//! 二重になって壊れやすいため。一時ディレクトリは 0700 なので、ほかのユーザーからは読めない。
+//! `execute_plan` が `session.json` の一部として実行用の一時ディレクトリへ書き、runner が
+//! `monitor.json` へ書き直してモニターに渡す。ai-usage のコマンドには選択中のエージェントの
+//! env の値が入る。一時ディレクトリは 0700 なのでほかのユーザーからは読めず、実行が終わると
+//! runner が `monitor.json` を消して `session.json` からもコマンドを外す
+//! （`runtime::cleanup_run_files`）。
 
 use std::path::{Path, PathBuf};
 

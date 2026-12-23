@@ -1072,6 +1072,25 @@ struct RunLayout {
     exe_path: PathBuf,
 }
 
+/// runner へ引き継ぐまでの実行資産。
+///
+/// 片付けは runner が終わるときに行うので、引き継ぐ前に失敗すると（ディスクが足りない、
+/// runner を起動できない等）誰も片付けず、プロンプト・タスクのスクリプト・env の値を含む
+/// ファイルがレポートの中に残り続ける。引き継がずに破棄したら、ここで片付ける。
+/// `runner.log` は原因の調査に使うので残る。
+struct RunFiles {
+    directory: PathBuf,
+    handed_over: bool,
+}
+
+impl Drop for RunFiles {
+    fn drop(&mut self) {
+        if !self.handed_over {
+            crate::runtime::cleanup_run_files(&self.directory);
+        }
+    }
+}
+
 pub fn execute_plan(
     plan: ExecutionPlan,
     parallelism: usize,
@@ -1099,6 +1118,10 @@ pub fn execute_plan(
         .keep();
     let tmp_dir = run_dir.join(".runtime");
     prepare_run_tmp_dir(&tmp_dir)?;
+    let mut run_files = RunFiles {
+        directory: tmp_dir.clone(),
+        handed_over: false,
+    };
     let layout = RunLayout {
         marker_dir: tmp_dir.join("markers"),
         queue_dir: tmp_dir.join("queue"),
@@ -1176,6 +1199,7 @@ pub fn execute_plan(
     let session_path = layout.tmp_dir.join("session.json");
     crate::runtime::atomic_json(&session_path, &session)?;
     crate::runtime::launch(&session_path)?;
+    run_files.handed_over = true;
     if let Some(parent) = state_file.parent()
         && let Err(error) =
             crate::runtime::atomic_json(&parent.join("active-run.json"), &session_path)
@@ -2945,6 +2969,72 @@ mod tests {
                 .map(String::as_str),
             Some("0")
         );
+    }
+
+    /// runner へ引き継ぐ前に失敗した実行は、誰も片付けない。プロンプト・スクリプト・env の
+    /// 値を含むファイルを、起動元が片付けてから失敗を返す。
+    #[cfg(unix)]
+    #[test]
+    fn a_run_that_cannot_start_leaves_no_prompts_or_environment_behind() {
+        let temporary = tempfile::tempdir().unwrap();
+        let target = temporary.path().join("repo");
+        std::fs::create_dir(&target).unwrap();
+        let mut agent = make_agent(vec!["claude", "-p"]);
+        agent.env.insert("TOKEN".into(), "secret-value".into());
+        agent.ai_usage = Some(crate::config::RuntimeAiUsage {
+            profile: "Work".into(),
+            provider: "claude".into(),
+        });
+        let plan = build_plan(
+            &agent,
+            vec![ResolvedTarget {
+                directory: target,
+                display_name: "repo".into(),
+                prompt: "secret-prompt".into(),
+                visibility: Visibility::Unknown,
+                defer: false,
+            }],
+            Some(vec!["true".into()]),
+            ResumeOptions::default(),
+        );
+        let reports = temporary.path().join("reports");
+        // テストのバイナリは `runner` として動かないので、引き継ぎは必ず失敗する。
+        let error = execute_plan(
+            plan,
+            1,
+            rate_control::now_epoch() + 3600,
+            &temporary.path().join("state.json"),
+            "",
+            &reports,
+            95,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("runner.log"), "{error:#}");
+
+        let run = std::fs::read_dir(&reports)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path()
+            .join(".runtime");
+        assert!(run.join("runner.log").is_file(), "原因の調査に使う");
+        let mut directories = vec![run];
+        while let Some(directory) = directories.pop() {
+            for entry in std::fs::read_dir(directory).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    directories.push(path);
+                    continue;
+                }
+                let text = String::from_utf8_lossy(&std::fs::read(&path).unwrap()).into_owned();
+                assert!(
+                    !text.contains("secret-prompt") && !text.contains("secret-value"),
+                    "{}: {text}",
+                    path.display()
+                );
+            }
+        }
     }
 
     #[test]

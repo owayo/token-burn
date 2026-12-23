@@ -14,6 +14,7 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
+pub(crate) use runner::cleanup_run_files;
 pub use runner::run;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
