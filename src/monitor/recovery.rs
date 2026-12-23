@@ -626,6 +626,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_lift_blocked_by_the_lock_is_reported_and_retried() {
+        // 回復は確かめられたが、別のプロセスがロックを握っていて解除できない場合。描画を
+        // 止めないよう待つのをやめ、理由を残して、次の確認で解除する。
+        let (_tmp, stop, pause_file, marker) = setup();
+        let before = paused(&pause_file, &api_pause(100.0));
+        let mut checker = checker(
+            &stop,
+            counted(&marker, &prints(&usage_json(0.0))),
+            Timing {
+                lock_timeout: Duration::from_millis(50),
+                ..timing(Duration::ZERO)
+            },
+        );
+
+        let held =
+            rate_control::FileLock::acquire(&rate_control::sidecar_lock_path(&pause_file)).unwrap();
+        let update = checker.poll().await;
+        let Some(Update::Checked(check)) = &update else {
+            panic!("expected a check: {update:?}");
+        };
+        assert_eq!(
+            check.detail,
+            "five_hour dropped from 100% to 0% (not lifted: the pause changed or was locked)"
+        );
+        assert_eq!(read_pause(&pause_file).unwrap().unwrap(), before);
+
+        drop(held);
+        let update = checker.poll().await;
+        assert!(matches!(update, Some(Update::Lifted { .. })), "{update:?}");
+        assert!(read_pause(&pause_file).unwrap().unwrap().is_lifted());
+        assert_eq!(fetches(&marker), 2);
+    }
+
+    #[tokio::test]
     async fn a_rejection_recorded_during_the_fetch_prevents_the_lift() {
         // 取得の最中に新しい拒否が届いた（世代と根拠の観測時刻が進んだ）。取得したデータは
         // その拒否より前のものかもしれないので、解除しない。

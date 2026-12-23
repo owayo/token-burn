@@ -2241,6 +2241,71 @@ mod tests {
         );
     }
 
+    /// ロックを握ったまま claim を始めさせ、claim がロックを待っている間に `change` を行う。
+    ///
+    /// 始めた側がまだロックに届いていなければ、変更後の状態を最初の判定で読むだけなので、
+    /// 期待する結果は変わらない（見逃すことはあっても、誤って失敗することは無い）。
+    fn claim_while_the_lock_is_held(
+        root: &Path,
+        deadline_epoch: Option<i64>,
+        change: impl FnOnce(&Path, &Path),
+    ) -> ClaimOutcome {
+        let queue = queue_with(root, 1);
+        let stop = root.join("stop");
+        let held = FileLock::acquire(&pause_lock_path(&pause_path_for(&stop))).unwrap();
+        let claiming = {
+            let (stop, queue) = (stop.clone(), queue.clone());
+            std::thread::spawn(move || {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(run_gate_claim(&stop, &queue, deadline_epoch, None))
+                    .unwrap()
+            })
+        };
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        change(&stop, &queue);
+        drop(held);
+        claiming.join().unwrap()
+    }
+
+    #[test]
+    fn a_stop_issued_between_the_check_and_the_claim_is_honored() {
+        // 判定を通り抜けてからロックを取るまでの隙間に停止が発行された場合。ロックの下で
+        // 確かめ直さないと、停止の後にタスクが 1 件（最悪、並列数ぶん）余計に始まる。
+        let tmp = tempfile::tempdir().unwrap();
+        let outcome = claim_while_the_lock_is_held(tmp.path(), None, |stop, _| {
+            write_stop_unlocked(stop, "weekly exhausted").unwrap();
+        });
+        assert_eq!(outcome, ClaimOutcome::Stopped);
+        assert!(tmp.path().join("queue/pending-0001").exists());
+
+        // 一時停止も同じ。再開がデッドラインより後になるので、待たずに止まる。
+        let tmp = tempfile::tempdir().unwrap();
+        let deadline = now_epoch() + 600;
+        let outcome = claim_while_the_lock_is_held(tmp.path(), Some(deadline), |stop, _| {
+            write_pause_file(
+                &pause_path_for(stop),
+                &PauseState::new(
+                    deadline + 3600,
+                    "five_hour",
+                    "five_hour 90% >= threshold 90%",
+                ),
+            )
+            .unwrap();
+        });
+        assert_eq!(outcome, ClaimOutcome::Stopped);
+        assert!(tmp.path().join("queue/pending-0001").exists());
+
+        // 別のワーカーが最後の 1 件を取っていたら、待たずに「残り無し」で終わる。
+        let tmp = tempfile::tempdir().unwrap();
+        let outcome = claim_while_the_lock_is_held(tmp.path(), None, |_, queue| {
+            std::fs::rename(queue.join("pending-0001"), queue.join("claimed-0001")).unwrap();
+        });
+        assert_eq!(outcome, ClaimOutcome::Empty);
+    }
+
     #[tokio::test]
     async fn gate_reports_rename_error_instead_of_retrying_forever() {
         let tmp = tempfile::tempdir().unwrap();

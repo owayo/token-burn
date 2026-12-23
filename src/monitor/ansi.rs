@@ -177,6 +177,42 @@ mod tests {
     }
 
     #[test]
+    fn maps_every_supported_attribute_and_resets_only_what_was_named() {
+        let style = |params: &str| apply_sgr(Style::default(), params);
+        for (on, off, modifier) in [
+            ("1", "22", Modifier::BOLD),
+            ("2", "22", Modifier::DIM),
+            ("3", "23", Modifier::ITALIC),
+            ("4", "24", Modifier::UNDERLINED),
+            ("7", "27", Modifier::REVERSED),
+        ] {
+            assert!(style(on).add_modifier.contains(modifier), "{on}");
+            let cleared = apply_sgr(style(&format!("31;{on}")), off);
+            assert!(!cleared.add_modifier.contains(modifier), "{off}");
+            assert_eq!(cleared.fg, Some(Color::Indexed(1)), "{off} は色を変えない");
+        }
+        // 16 色（明るい色は 8〜15 番）、256 色、RGB。前景と背景を取り違えない。
+        for (params, fg, bg) in [
+            ("30", Some(Color::Indexed(0)), None),
+            ("97", Some(Color::Indexed(15)), None),
+            ("47", None, Some(Color::Indexed(7))),
+            ("100", None, Some(Color::Indexed(8))),
+            ("48;5;21", None, Some(Color::Indexed(21))),
+            ("48:2:1:2:3", None, Some(Color::Rgb(1, 2, 3))),
+            ("31;39", Some(Color::Reset), None),
+            ("41;49", None, Some(Color::Reset)),
+        ] {
+            assert_eq!((style(params).fg, style(params).bg), (fg, bg), "{params}");
+        }
+        // 空の指定と 0 は全体を戻す。知らない番号と、種類の分からない 38 は何も変えない。
+        let styled = style("1;31;44");
+        assert_eq!(apply_sgr(styled, ""), Style::default());
+        assert_eq!(apply_sgr(styled, "0"), Style::default());
+        assert_eq!(apply_sgr(styled, "53"), styled);
+        assert_eq!(apply_sgr(styled, "38;9"), styled);
+    }
+
+    #[test]
     fn drops_other_escape_sequences_and_control_characters() {
         // ペインのタイトル変更（OSC）やカーソル移動を描画へ持ち込まない。
         let input = "a\x1b]2;title\x07b\x1b[2Kc\x1b]0;x\x1b\\d\x07\x08e\tf";
