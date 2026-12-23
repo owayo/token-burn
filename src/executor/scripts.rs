@@ -2982,12 +2982,25 @@ mod tests {
         let worker_path = root.join("worker-0.sh");
         std::fs::write(&worker_path, worker).unwrap();
 
-        let output = std::process::Command::new("/bin/bash")
+        let mut command = std::process::Command::new("/bin/bash");
+        command
             .arg(&worker_path)
             .stdin(std::process::Stdio::null())
-            .process_group(0)
-            .output()
-            .unwrap();
+            .process_group(0);
+        // 本番の PTY の起動（portable-pty）と同じく、SIGINT を既定の動作に戻してから起動する。
+        // テストを非対話シェルの `&` から流すと、SIGINT は無視する設定のまま引き継がれる。
+        // bash は起動時に無視されていたシグナルを trap できず、キャンセルしたタスクが
+        // 最後まで動いて `done-1` になり、このテストだけが落ちる。
+        // SAFETY: fork と exec の間では async-signal-safe な signal(2) だけを呼ぶ。
+        unsafe {
+            command.pre_exec(|| {
+                if libc::signal(libc::SIGINT, libc::SIG_DFL) == libc::SIG_ERR {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let output = command.output().unwrap();
         let mut names: Vec<String> = std::fs::read_dir(&markers)
             .unwrap()
             .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())

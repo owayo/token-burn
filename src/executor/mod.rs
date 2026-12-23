@@ -2353,9 +2353,13 @@ mod tests {
             Some("five_hour dropped from 100% to 0%")
         );
 
-        // 解除の後（次の秒以降）に API が拒否したら、再発として書かれる。
+        // 解除の後（次の秒以降）に API が拒否したら、再発として書かれる。観測時刻は冒頭の
+        // `now` ではなく解除時刻から作る。解除時刻は `lift_pause` が自分で現在時刻から取る
+        // ので、ここまでに秒をまたぐと `now + 1` が「解除と同じ秒の観測」になって無視される
+        // （負荷の高い Windows の CI で落ちた）。
+        let lifted_at = state.lifted_at.expect("解除した時刻を残す");
         let rejected = PauseState::new(now + 1800, "five_hour", "request rejected (five_hour)")
-            .observed(PauseSource::Api, PauseCause::Rejected, now + 1)
+            .observed(PauseSource::Api, PauseCause::Rejected, lifted_at + 1)
             .with_basis(100.0, Some(now + 1770));
         let outcome = rate_control::write_pause(&pause_file, &rejected).unwrap();
         assert_eq!(

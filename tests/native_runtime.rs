@@ -375,8 +375,12 @@ fn snapshot_write_failure_keeps_workers_running_and_retries_publication() {
     let backup = directory.join("snapshot-backup.json");
     wait_until(|| json(&snapshot)["ready"] == true);
     fs::copy(&snapshot, &backup).unwrap();
-    fs::remove_file(&snapshot).unwrap();
-    fs::create_dir(&snapshot).unwrap();
+    // runner は画面が変わるたびに書き直すので、消してからディレクトリを作るまでの間に新しい
+    // ファイルが入ることがある。作れるまで繰り返す。
+    wait_until(|| {
+        let _ = fs::remove_file(&snapshot);
+        fs::create_dir(&snapshot).is_ok()
+    });
     fs::write(
         directory.join("controls/resize.json"),
         r#"{"Resize":{"worker":0,"rows":25,"cols":80}}"#,
@@ -388,7 +392,9 @@ fn snapshot_write_failure_keeps_workers_running_and_retries_publication() {
     });
     let log = fs::read_to_string(directory.join("runner.log")).unwrap();
     fs::remove_dir(&snapshot).unwrap();
-    fs::rename(&backup, &snapshot).unwrap();
+    // runner が先に公開し直していたら、そちらを残す。rename で戻すと、最後の画面を古い控えで
+    // 上書きし得る。
+    let _ = fs::hard_link(&backup, &snapshot);
     assert!(log.contains("Cannot publish snapshot"), "{log}");
     wait_until(|| json(&snapshot)["finished"] == true);
     let state = json(&snapshot);
