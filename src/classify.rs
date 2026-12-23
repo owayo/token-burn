@@ -45,10 +45,14 @@ impl ResultClass {
 
 /// `claude --resume <id>` が対象のセッションを見つけられなかったときのエラー文。
 ///
-/// 実測（Claude Code 2.1.280）では exit 1 と共に
+/// 実測（Claude Code 2.1.280 / 2.1.357）では exit 1 と共に
 /// `{"type":"result","subtype":"error_during_execution","is_error":true,"num_turns":0,
 /// "errors":["No conversation found with session ID: <id>"]}` が出る（`result` 文字列は無い）。
 const RESUME_NOT_FOUND_MESSAGE: &str = "No conversation found with session ID";
+
+/// 同じ失敗を表す構造化された理由（`startup_failure_reason`）。2.1.357 では上の文言と
+/// 両方が付く（実測）。エラー文は版によって変わり得るので、こちらでも判定する。
+const RESUME_NOT_FOUND_REASON: &str = "resume_target_not_found";
 
 /// result イベントのメッセージ。`result` 文字列が無ければ `errors[]` を `; ` で連結する。
 ///
@@ -71,23 +75,24 @@ pub fn result_message(result: &serde_json::Value) -> Option<String> {
 /// 「`--resume` したセッションが存在しない」ことを示す result か。
 ///
 /// 任意のエラー文で判定しない。起動時の実行エラー（`error_during_execution`）で、
-/// この試行で会話が 1 ターンも進んでおらず（`num_turns: 0`）、かつ `errors[]` に
-/// セッション不存在の文言があるときだけ。取り違えると、本当に失敗したタスクを
-/// 「まだ始まっていない」と見なして新規セッションで二重に実行してしまう。
+/// この試行で会話が 1 ターンも進んでおらず（`num_turns: 0`）、かつ `startup_failure_reason`
+/// か `errors[]` の文言がセッションの不存在を示すときだけ。取り違えると、本当に失敗した
+/// タスクを「まだ始まっていない」と見なして新規セッションで二重に実行してしまう。
 /// `num_turns` を見るのは、作業が進んだ後に同じ文言が混ざっても、元のプロンプトから
 /// やり直させないため（ターンが進んでいれば、やり直しは二重実行になる）。
 fn is_resume_not_found(result: &serde_json::Value) -> bool {
     result.get("subtype").and_then(|s| s.as_str()) == Some("error_during_execution")
         && result.get("num_turns").and_then(|n| n.as_u64()) == Some(0)
-        && result
-            .get("errors")
-            .and_then(|e| e.as_array())
-            .is_some_and(|errors| {
-                errors
-                    .iter()
-                    .filter_map(|e| e.as_str())
-                    .any(|e| e.contains(RESUME_NOT_FOUND_MESSAGE))
-            })
+        && (result["startup_failure_reason"].as_str() == Some(RESUME_NOT_FOUND_REASON)
+            || result
+                .get("errors")
+                .and_then(|e| e.as_array())
+                .is_some_and(|errors| {
+                    errors
+                        .iter()
+                        .filter_map(|e| e.as_str())
+                        .any(|e| e.contains(RESUME_NOT_FOUND_MESSAGE))
+                }))
 }
 
 /// 何もせずに終わった通知のターンの result か。
@@ -703,6 +708,28 @@ mod tests {
             )
         );
         assert_eq!(classify_content(RESUME_NOT_FOUND).exit_code(), 4);
+    }
+
+    /// エラー文が変わっても、構造化された理由があれば再開不能と判定する。ほかの起動時の
+    /// 失敗の理由や、会話が進んだ後の result では判定しない。
+    #[test]
+    fn structured_reason_identifies_a_missing_resumed_session() {
+        let reworded = r#"{"type":"result","subtype":"error_during_execution","is_error":true,"num_turns":0,"errors":["The conversation could not be loaded"],"startup_failure_reason":"resume_target_not_found"}"#;
+        assert_eq!(
+            classify_content(reworded),
+            ResultClass::ResumeUnavailable("The conversation could not be loaded".to_string())
+        );
+        let held_elsewhere =
+            reworded.replace("resume_target_not_found", "session_held_by_background");
+        assert!(matches!(
+            classify_content(&held_elsewhere),
+            ResultClass::Failed(_)
+        ));
+        let after_progress = reworded.replace("\"num_turns\":0", "\"num_turns\":3");
+        assert!(matches!(
+            classify_content(&after_progress),
+            ResultClass::Failed(_)
+        ));
     }
 
     /// 同じ文言でも起動時の実行エラーでなければ再開不能とは見なさない。取り違えると、
