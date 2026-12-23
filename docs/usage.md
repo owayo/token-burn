@@ -83,9 +83,9 @@ Execution runs independently of the screen. Detaching or losing the terminal lea
 
 Tasks start only after all pseudo-terminals are ready. Startup failure terminates workers already created. Every run uses its own directory, leaving other runs and queues alone. Workers and the monitor share the original reset timestamp, so startup work cannot extend the deadline.
 
-Completion prints the final tally and log path. Up to 20 failure or retry reasons follow it; all reasons are saved to `errors.txt`. A failure to save that file produces a warning and does not prevent the summary or cleanup. Session metadata and the last screen are retained in `.runtime/` within the report directory; prompts and executable scripts are deleted after completion. Report cleanup skips active runs. With redirected stdin or stdout, the client waits without drawing and prints the final summary.
+Completion prints the final tally and log path. Up to 20 failure or retry reasons follow it; all reasons are saved to `errors.txt`. A failure to save that file produces a warning and does not prevent the summary or cleanup. Session metadata and the last screen are retained in `.runtime/` within the report directory; prompts, executable scripts, and the agent's environment values are deleted after completion. Report cleanup skips active runs. With redirected stdin or stdout, the client waits without drawing and prints the final summary.
 
-A temporary failure to publish a screen snapshot leaves workers running and is retried. Startup metadata is saved before workers can claim tasks. Execution scripts and prompts are cleaned up after errors as well as successful completion. A symlinked configuration uses the same session lookup for `run` and `attach`.
+A temporary failure to publish a screen snapshot leaves workers running and is retried. Startup metadata is saved before workers can claim tasks. Execution scripts and prompts are cleaned up after errors, and when a run fails to start, as well as after successful completion. A symlinked configuration uses the same session lookup for `run` and `attach`.
 
 Only one run can be active for a configuration at a time. Use `token-burn attach` to return to its screen.
 
@@ -106,4 +106,4 @@ Result classification and interrupted-session recording read Claude Code JSONL o
 - **Interrupted-session persistence**: Saves resume information and updates failed-resume counts before publishing completion markers, so automatic session teardown cannot interrupt those writes
 - **Concurrent-safe state**: Parallel workers update `state.json` with atomic rename under a stable sidecar lock file; malformed or unreadable existing state aborts the update without overwriting previously recorded history
 
-Logs are written under `report_dir` (default `~/Documents/token-burn`), and report directories older than `cleanup_after` are deleted automatically; see [Settings](configuration.md#settings).
+Logs are written under `report_dir` (default `~/Documents/token-burn`), and report directories of runs that finished longer than `cleanup_after` ago are deleted automatically; see [Settings](configuration.md#settings).

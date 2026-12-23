@@ -14,11 +14,11 @@ Every command and option of `token-burn`. The [README](../README.md#usage) shows
 | `config` | Create, edit, and save configuration in a TUI (requires a TTY) |
 | `clean` | Clean up old report directories |
 
-`init` also accepts `--force` (`-f`) to overwrite existing files without confirmation.
+`init` also accepts `--force` (`-f`) to overwrite existing files without confirmation. If the config file is a symbolic link, `prompts/` is created next to the file it points to.
 
 `config` edits the file selected by `--config <PATH>`, creating one if needed. It validates the draft and shows changes before saving. See [Settings TUI](configuration.md#settings-tui) for controls.
 
-`clean` accepts `--older-than` to override the configured `cleanup_after` duration (e.g., `--older-than 3d`). A directory that cannot be removed is reported with its path and the rest are still removed; `clean` then exits with a non-zero status.
+`clean` accepts `--older-than` to override the configured `cleanup_after` duration (e.g., `--older-than 3d`). With `--dry-run` it only lists the directories it would remove. A directory that cannot be removed is reported with its path and the rest are still removed; `clean` then exits with a non-zero status.
 
 ## Options
 
@@ -26,7 +26,7 @@ Every command and option of `token-burn`. The [README](../README.md#usage) shows
 |--------|-------|-------------|
 | `--config <PATH>` | `-c` | Config file path (default: `~/.config/token-burn/config.toml`) |
 | `--agent <NAME>` | | Force specific agent |
-| `--dry-run` | `-n` | Preview without executing |
+| `--dry-run` | `-n` | Preview without executing (`run`, `clean`, and `init`) |
 | `--fresh` | | Ignore saved state — both the processed history and saved interrupted sessions — and process all targets from scratch |
 | `--no-resume` | | Start every target in a new session, ignoring saved interrupted sessions (processed targets are still skipped) |
 | `--limit <N>` | `-l` | Maximum number of targets to process (`N >= 1`) |
@@ -54,4 +54,4 @@ In settings, `Tab` / `Enter` / `Esc` returns to the target list. Press `Enter` t
 
 ## Target paths
 
-When you pass one or more `PATH` arguments to `run`, scan discovery and state-based skipping are bypassed for those directories. Equivalent paths such as `repo` and `./repo` are normalized and deduplicated, so the same directory is never executed twice in a single run. Saved interrupted sessions still apply, so after a rate limit, re-running the same `token-burn run PATH...` continues the interrupted session.
+When you pass one or more `PATH` arguments to `run`, scan discovery and state-based skipping are bypassed for those directories. Equivalent paths such as `repo` and `./repo`, and paths that reach the same directory through a symbolic link, count as one, so the same directory is never executed twice in a single run. With `--public-only`, only the paths that belong to a `username` in `[[scan]]` and are detected as public are processed. Saved interrupted sessions still apply, so after a rate limit, re-running the same `token-burn run PATH...` continues the interrupted session.

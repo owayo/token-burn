@@ -31,9 +31,9 @@ Weekdays and policy values use selection lists. Register profiles first, then se
 
 For commands, enter the executable on the first line and one argument per subsequent line. Arguments containing spaces stay on one line. Represent empty arguments, arguments containing newlines, or arguments starting with a double quote as JSON strings. Environment variables use one `KEY = "value"` per line. Prompts accept inline text or a `.md` path. In these multiline inputs, `Enter` inserts a newline and `Ctrl-S` applies the edit.
 
-Files change only when you confirm saving. A new configuration starts with one agent, one scan source, and an inline prompt. Change the placeholder reset schedule (Monday at 09:00 UTC) and scan directory (`~/GitHub`) to match your setup. Existing prompt files are referenced without editing their contents.
+Files change only when you confirm saving. A new configuration starts with one agent, one scan source, and an inline prompt. Change the placeholder reset schedule (Monday at 09:00 UTC) and scan directory (`~/GitHub`) to match your setup. Existing prompt files are referenced without editing their contents. A required field without a value is shown as `未設定（必須）` (not set, required), and the file cannot be saved until you fill it in.
 
-Saving uses the same validation as normal configuration loading, backs up the existing file as `config.toml.bak.<random suffix>`, and replaces it atomically. Unedited settings, comments (including the comment lines above an edited key), unknown keys, inline tables, and existing line endings are preserved. Symlinks are followed when saving. Changes made by another editor cause a conflict instead of being overwritten. The review masks environment values and authentication options in commands; environment values remain visible in their editing dialog.
+Saving uses the same validation as normal configuration loading, backs up the existing file as `config.toml.bak.<random suffix>`, and replaces it atomically. Unedited settings, comments, unknown keys, inline tables, and existing line endings are preserved. Comment lines above a key you edit or clear, or above an agent or other entry you delete, stay too; only comments on the same line as a removed value or inside a deleted entry go with it. In an environment table (`[agents.env]`) or a command written over several lines, only the elements you change are rewritten. Symlinks are followed when saving. Changes made by another editor cause a conflict instead of being overwritten. The review masks environment values and authentication options in commands; environment values remain visible in their editing dialog.
 
 Both stdin and stdout must be terminals. Opening the editor does not start agents, invoke ai-usage, or scan repositories. Repair TOML syntax errors in a text editor before opening the TUI.
 
@@ -53,7 +53,7 @@ skip_within = "7d"    # optional
 |-------|-------------|---------|
 | `parallelism` | Number of concurrent tasks (`>= 1`, overridable per run with `--workers`) | `3` |
 | `skip_within` | Skip directories processed within this duration | `"7d"`, `"24h"`, `"1d12h"` |
-| `cleanup_after` | Auto-delete report directories older than this duration | `"7d"` (default) |
+| `cleanup_after` | Auto-delete a report directory once this long has passed since its run finished | `"7d"` (default) |
 | `report_dir` | Directory to save execution logs (relative paths are resolved against the current working directory) | `~/Documents/token-burn` (default) |
 | `limit` | Maximum number of targets to process per run (`>= 1`) | `10` (default) |
 | `rate_limit_threshold` | Hold back new tasks when the five-hour / seven-day window utilization reaches this percentage (`1-100`). A seven-day window stops the run permanently; a five-hour window only pauses until it resets. The monthly overage window never triggers either. See [Rate limits](rate-limits.md) | `95` (default) |
@@ -258,13 +258,13 @@ When `username` is not set, repositories are included even if they do not have a
 
 Symlinks are skipped during directory scanning to prevent infinite recursion from circular links.
 
-Directories that cannot be read — for example a subdirectory without read permission — are skipped with a warning and the scan continues, matching how missing `base_dirs` and symlinks are handled. A single unreadable subdirectory does not abort `run` / `list` before any repository is processed.
+Directories that cannot be read — for example a subdirectory without read permission — are skipped with a warning and the scan continues, matching how missing `base_dirs` and symlinks are handled. A single unreadable subdirectory does not abort `run` / `list` before any repository is processed. A repository whose directory name is not valid UTF-8 is also skipped with a warning.
 
 If multiple `[[scan]]` entries discover the same repository directory, scan results are deduplicated by directory path so the same repository is not executed twice in a single run.
 
-Directory paths are normalized to absolute paths before deduplication and state tracking, so equivalent relative paths such as `repo` and `./repo` are treated as the same target.
+Two paths are the same target when they resolve to the same real directory. That covers relative paths such as `repo` and `./repo`, a symbolic link and the directory it points to, and `~/github` and `~/GitHub` on a case-insensitive disk. They also share the processed history.
 
-The same normalization and deduplication rule also applies when `token-burn run PATH...` is used to force specific directories.
+The same rule and deduplication also apply when `token-burn run PATH...` is used to force specific directories.
 
 ## Prompts
 
@@ -291,4 +291,4 @@ prompt = "prompts/test-coverage.md"
 | `directory` | Path to the target directory (required). Must be an existing directory |
 | `prompt` | Prompt override for this target. If omitted, `[prompts].default` is used |
 
-If a target's `directory` matches a scan result, the explicit target takes precedence.
+If a target's `directory` matches a scan result, the explicit target takes precedence. When several `[[targets]]` entries point to the same directory, the last one applies.
