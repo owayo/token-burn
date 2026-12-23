@@ -1266,6 +1266,7 @@ fn prepare_task_queue(
             .get(&task.directory)
             .map(|entry| TaskResume {
                 entry,
+                prompt: &plan.resume.prompt,
                 prompt_file: &resume_prompt_file,
             });
         let task_script = build_task_script(&TaskCtx {

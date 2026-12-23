@@ -59,18 +59,9 @@ impl Settings {
                     .as_deref()
                     .unwrap_or(&config.prompts.default),
             ),
-            overrides: config
-                .targets
-                .iter()
-                .filter_map(|target| {
-                    Some((
-                        {
-                            let path = crate::config::resolve_directory(&target.directory).ok()?;
-                            path.canonicalize().unwrap_or(path)
-                        },
-                        resolve(target.prompt.as_deref()?),
-                    ))
-                })
+            overrides: target_prompts(config)
+                .into_iter()
+                .filter_map(|(path, prompt)| Some((path, resolve(prompt?))))
                 .collect(),
             resume,
             resume_prompt: if plan.resume.prompt.is_empty() {
@@ -85,7 +76,26 @@ impl Settings {
     }
 }
 
-pub fn add(directory: &Path, session: &mut Session, path: &Path) -> Result<()> {
+/// `[[targets]]` の各ディレクトリに書かれた prompt。同じディレクトリを指す項目が複数あれば、
+/// 実行開始時の一覧と同じく最後の項目に従う（最後の項目に prompt が無ければ、前の項目の
+/// prompt も使わない）。
+fn target_prompts(config: &Config) -> BTreeMap<PathBuf, Option<&str>> {
+    config
+        .targets
+        .iter()
+        .filter_map(|target| {
+            let path = crate::config::resolve_directory(&target.directory).ok()?;
+            let path = path.canonicalize().unwrap_or(path);
+            Some((path, target.prompt.as_deref()))
+        })
+        .collect()
+}
+
+/// `path` を実行中のセッションのキューへ足す。`exe` はワーカーが呼び直す token-burn の
+/// 実行ファイルで、runner が起動時に調べたものを渡す。追加のたびに `current_exe()` で
+/// 調べると、実行中に token-burn を入れ替えた Linux では `/proc/self/exe` が
+/// `… (deleted)` を返し、追加したタスクのスクリプトだけが存在しないパスを呼ぶ。
+pub fn add(directory: &Path, session: &mut Session, exe: &Path, path: &Path) -> Result<()> {
     anyhow::ensure!(
         crate::rate_control::now_epoch() < session.monitor.deadline_epoch,
         "The run deadline has passed"
@@ -162,15 +172,15 @@ pub fn add(directory: &Path, session: &mut Session, path: &Path) -> Result<()> {
     let prompt_file = directory.join(format!("prompt-{index}.txt"));
     let script_file = directory.join("tasks").join(format!("task-{index:04}.sh"));
     let pending = directory.join("queue").join(format!("pending-{index:04}"));
-    let resume_prompt = directory.join("resume-prompt.txt");
-    let exe = std::env::current_exe()?;
+    let resume_prompt_file = directory.join("resume-prompt.txt");
+    let resume_prompt = match resumed {
+        Some(_) => settings.resume_prompt.map_err(anyhow::Error::msg)?,
+        None => String::new(),
+    };
     let result = (|| -> Result<()> {
         fs::write(&prompt_file, &target.prompt)?;
-        if resumed.is_some() && !resume_prompt.try_exists()? {
-            fs::write(
-                &resume_prompt,
-                settings.resume_prompt.map_err(anyhow::Error::msg)?,
-            )?;
+        if resumed.is_some() && !resume_prompt_file.try_exists()? {
+            fs::write(&resume_prompt_file, &resume_prompt)?;
         }
         let script = build_task_script(&TaskCtx {
             idx: index,
@@ -180,7 +190,7 @@ pub fn add(directory: &Path, session: &mut Session, path: &Path) -> Result<()> {
             prompt_file: &prompt_file,
             run_dir: &session.monitor.report_dir,
             marker_dir: &session.monitor.marker_dir,
-            exe_path: &exe,
+            exe_path: exe,
             state_file: &session.state_file,
             stop_file: &session.monitor.stop_file,
             rate_limit_threshold: session.monitor.threshold,
@@ -188,7 +198,8 @@ pub fn add(directory: &Path, session: &mut Session, path: &Path) -> Result<()> {
             save_interrupted: session.save_interrupted,
             resume: resumed.map(|entry| TaskResume {
                 entry,
-                prompt_file: &resume_prompt,
+                prompt: &resume_prompt,
+                prompt_file: &resume_prompt_file,
             }),
             discard_session: discard,
         });

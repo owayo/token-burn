@@ -36,6 +36,8 @@ pub async fn run(path: &Path) -> Result<()> {
 async fn supervise(directory: &Path, session: &Session) -> Result<()> {
     let mut session = session.clone();
     let session = &mut session;
+    // 実行の途中で token-burn が入れ替わる前に調べておく（`append::add` が使う）。
+    let exe = std::env::current_exe()?;
     let active = OpenOptions::new()
         .read(true)
         .write(true)
@@ -92,7 +94,7 @@ async fn supervise(directory: &Path, session: &Session) -> Result<()> {
                         let result = if monitor_finished || !accepting || !state.can_add {
                             Err(anyhow::anyhow!("This run is stopping or has finished"))
                         } else {
-                            crate::executor::append::add(directory, session, &path)
+                            crate::executor::append::add(directory, session, &exe, &path)
                         };
                         state.addition = Some(super::Addition {
                             id,

@@ -48,7 +48,9 @@ pub(super) struct TaskCtx<'a> {
 /// 中断セッションを再開するタスクの情報。
 pub(super) struct TaskResume<'a> {
     pub(super) entry: &'a ResumeEntry,
-    /// 継続プロンプトのファイル（元の指示は会話履歴に残っているので、元のプロンプトは送らない）。
+    /// 継続プロンプト（元の指示は会話履歴に残っているので、元のプロンプトは送らない）と、
+    /// それを書いたファイル。
+    pub(super) prompt: &'a str,
     pub(super) prompt_file: &'a Path,
 }
 
@@ -89,14 +91,20 @@ pub(super) fn build_task_script(ctx: &TaskCtx<'_>) -> String {
         "━━━ Temporary launch failure (will retry next run): exit {LAUNCH_TEMPFAIL_EXIT} ━━━"
     ));
     let stop_file_escaped = shell_escape_path(ctx.stop_file);
-    let cmd_str = build_shell_command(&ctx.agent.command, &ctx.agent.env, ctx.prompt_file);
-    let mark_cmd = format!(
-        "{} mark {} {} {}",
-        shell_escape_path(ctx.exe_path),
+    let cmd_str = build_shell_command(
+        &end_options_before(&ctx.task.prompt, &ctx.agent.command, ctx.output),
+        &ctx.agent.env,
+        ctx.prompt_file,
+    );
+    // mark と resume-entry に渡す「どのエージェントの、どのターゲットか」。`--` の後ろに置くのは、
+    // `-` で始まるエージェント名を token-burn 自身のオプションと読ませないため。
+    let entry_args = format!(
+        "-- {} {} {}",
         shell_escape(&ctx.agent.name),
         shell_escape_path(&ctx.task.directory),
         shell_escape_path(ctx.state_file),
     );
+    let mark_cmd = format!("{} mark {entry_args}", shell_escape_path(ctx.exe_path));
 
     let mut script = format!("CURRENT_TASK_LOG={log_file}\n");
     let last_line_cmd = format!(
@@ -130,14 +138,6 @@ pub(super) fn build_task_script(ctx: &TaskCtx<'_>) -> String {
     );
 
     let tb_cmd = shell_escape_path(ctx.exe_path);
-    // resume-entry に渡す「どのエージェントの、どのターゲットか」。mark と同じ並び。
-    let entry_args = format!(
-        "{} {} {}",
-        shell_escape(&ctx.agent.name),
-        shell_escape_path(&ctx.task.directory),
-        shell_escape_path(ctx.state_file),
-    );
-
     let is_claude = ctx.output == OutputPipeline::ClaudeStreamJson;
     if is_claude {
         let attempt = ClaudeAttempt {
@@ -158,8 +158,11 @@ pub(super) fn build_task_script(ctx: &TaskCtx<'_>) -> String {
                     end..end,
                     ["--resume".to_string(), resume.entry.session_id.clone()],
                 );
-                let resume_cmd =
-                    build_shell_command(&resume_command, &ctx.agent.env, resume.prompt_file);
+                let resume_cmd = build_shell_command(
+                    &end_options_before(resume.prompt, &resume_command, ctx.output),
+                    &ctx.agent.env,
+                    resume.prompt_file,
+                );
                 // RESUMING はワーカーのシェルに残る。再開しないタスクでも必ず値を入れ直す。
                 script += "RESUMING=1\n";
                 script += &format!(
@@ -182,7 +185,7 @@ pub(super) fn build_task_script(ctx: &TaskCtx<'_>) -> String {
                 script += &format!(
                     concat!(
                         "if [ \"$CLASS_CODE\" -eq {unavailable} ] && [ \"$CANCELLED\" -eq 0 ]; then\n",
-                        "  {tb} resume-entry forget {args} --session {session} || true\n",
+                        "  {tb} resume-entry forget --session {session} {args} || true\n",
                         "  echo {notice}\n",
                         "  RESUMING=0\n",
                         "  CURRENT_FAILED_MARKER={failed}\n",
@@ -211,7 +214,7 @@ pub(super) fn build_task_script(ctx: &TaskCtx<'_>) -> String {
                 // 保存済みの ID と一致するときだけ消すので、後から保存された記録は消さない。
                 if let Some(old) = ctx.discard_session {
                     script += &format!(
-                        "{tb} resume-entry forget {args} --session {session} || true\n",
+                        "{tb} resume-entry forget --session {session} {args} || true\n",
                         tb = tb_cmd,
                         args = entry_args,
                         session = shell_escape(old),
@@ -290,7 +293,7 @@ pub(super) fn build_task_script(ctx: &TaskCtx<'_>) -> String {
         // プロンプトは元の指示（再開時も ctx.prompt_file は元のプロンプト）のハッシュを残す。
         let save_line = if ctx.save_interrupted {
             format!(
-                "    {tb} resume-entry save {args} --jsonl \"$JSONL\" --prompt-file {prompt} || echo {warn}\n",
+                "    {tb} resume-entry save --jsonl \"$JSONL\" --prompt-file {prompt} {args} || echo {warn}\n",
                 tb = tb_cmd,
                 args = entry_args,
                 prompt = shell_escape_path(ctx.prompt_file),
@@ -309,7 +312,7 @@ pub(super) fn build_task_script(ctx: &TaskCtx<'_>) -> String {
         // （エージェントが起動していない）は数えない。
         let fail_cmd = ctx.resume.as_ref().map(|resume| {
             format!(
-                "if [ \"$RESUMING\" = 1 ]; then {tb} resume-entry fail {args} --session {session} || true; fi\n",
+                "if [ \"$RESUMING\" = 1 ]; then {tb} resume-entry fail --session {session} {args} || true; fi\n",
                 tb = tb_cmd,
                 args = entry_args,
                 session = shell_escape(&resume.entry.session_id),
@@ -726,6 +729,23 @@ fn build_task_header_script(idx: usize, total: usize, display_name: &str) -> Str
         shell_escape(&pane_title),
         shell_escape(&section_title),
     )
+}
+
+/// `-` で始まるプロンプト（箇条書きや front matter の `---` で始まる `.md`）を、claude と codex が
+/// オプションと読んで起動に失敗しないよう、command の末尾に `--` を足す。
+///
+/// ほかのプロンプトでは足さない。受け取った引数の後ろにオプションを足すラッパーでは、`--` が
+/// あるとそのオプションが位置引数になる。claude / codex 以外は `--` を解釈するとは限らないので、
+/// 従来どおりそのまま渡す。
+fn end_options_before(prompt: &str, command: &[String], output: OutputPipeline) -> Vec<String> {
+    let mut command = command.to_vec();
+    if prompt.starts_with('-')
+        && output != OutputPipeline::Raw
+        && super::flags::claude_option_range(&command).end == command.len()
+    {
+        command.push("--".to_string());
+    }
+    command
 }
 
 /// 対象ディレクトリでエージェントを起動するコマンド文字列を組み立てる。
@@ -1154,7 +1174,7 @@ mod tests {
         );
         assert!(
             script.contains(
-                "elif '/usr/local/bin/token-burn' mark 'codex' '/tmp/repo' '/tmp/state.json'; then\n  touch '/tmp/done-2'"
+                "elif '/usr/local/bin/token-burn' mark -- 'codex' '/tmp/repo' '/tmp/state.json'; then\n  touch '/tmp/done-2'"
             ),
             "{script}"
         );
@@ -1999,6 +2019,25 @@ mod tests {
     }
 
     #[test]
+    fn worker_script_and_the_claim_command_agree_on_exit_codes() {
+        // 前後のテストは終了コードを数値で書いたスタブを使う。どちらか片方の値だけが変わっても
+        // 気付けるよう、claim 側の定義から作ったスタブで同じ分岐に入ることを確かめる。
+        use crate::rate_control::ClaimOutcome;
+        let exits_with = |outcome: ClaimOutcome| format!("exit {}", outcome.exit_code());
+
+        let (tmp, _, output) = run_worker_script(&exits_with(ClaimOutcome::Stopped), 1);
+        assert!(output.contains("━━━ Stopped ━━━"), "{output}");
+        assert!(!tmp.path().join("queue/idle-0").exists(), "{output}");
+
+        let (tmp, _, output) = run_worker_script(&exits_with(ClaimOutcome::Empty), 0);
+        assert!(output.contains("All tasks completed"), "{output}");
+        assert!(tmp.path().join("queue/idle-0").exists(), "{output}");
+
+        let claimed = ClaimOutcome::Claimed("0001".to_string());
+        assert_eq!(claimed.exit_code(), 0, "0 のときだけ番号を読んで実行する");
+    }
+
+    #[test]
     fn worker_script_ends_quietly_when_the_queue_is_empty() {
         // pending 無し（20）は停止ではないので「Stopped」を出さずに終える。ここで
         // 停止と表示すると、正常に消化し切ったのか止められたのか区別できなくなる。
@@ -2122,7 +2161,7 @@ mod tests {
         let branch = &script[case2..case3];
         assert!(
             branch.contains(
-                "'/usr/local/bin/token-burn' resume-entry save 'claude' '/tmp/repo' '/tmp/state.json' --jsonl \"$JSONL\" --prompt-file '/tmp/prompt.txt' ||"
+                "'/usr/local/bin/token-burn' resume-entry save --jsonl \"$JSONL\" --prompt-file '/tmp/prompt.txt' -- 'claude' '/tmp/repo' '/tmp/state.json' ||"
             ),
             "{branch}"
         );
@@ -2150,7 +2189,7 @@ mod tests {
 
         let forget = script
             .find(&format!(
-                "'/usr/local/bin/token-burn' resume-entry forget 'claude' '/tmp/repo' '/tmp/state.json' --session '{SESSION}' || true\n"
+                "'/usr/local/bin/token-burn' resume-entry forget --session '{SESSION}' -- 'claude' '/tmp/repo' '/tmp/state.json' || true\n"
             ))
             .unwrap_or_else(|| panic!("forget missing: {script}"));
         let launch = script
@@ -2190,6 +2229,7 @@ mod tests {
         let mut ctx = task_ctx_for_test(4, &agent, &task, &tmp, OutputPipeline::ClaudeStreamJson);
         ctx.resume = Some(TaskResume {
             entry: &entry,
+            prompt: "continue please",
             prompt_file: std::path::Path::new("/tmp/resume-prompt.txt"),
         });
         let script = build_task_script(&ctx);
@@ -2215,7 +2255,7 @@ mod tests {
         let rest = &script[fallback..];
         assert!(
             rest.contains(&format!(
-                "resume-entry forget 'claude' '/tmp/repo' '/tmp/state.json' --session '{SESSION}' || true"
+                "resume-entry forget --session '{SESSION}' -- 'claude' '/tmp/repo' '/tmp/state.json' || true"
             )),
             "{rest}"
         );
@@ -2234,11 +2274,104 @@ mod tests {
         // 再開したセッションの失敗は数える
         assert!(
             script.contains(&format!(
-                "if [ \"$RESUMING\" = 1 ]; then '/usr/local/bin/token-burn' resume-entry fail 'claude' '/tmp/repo' '/tmp/state.json' --session '{SESSION}' || true; fi"
+                "if [ \"$RESUMING\" = 1 ]; then '/usr/local/bin/token-burn' resume-entry fail --session '{SESSION}' -- 'claude' '/tmp/repo' '/tmp/state.json' || true; fi"
             )),
             "{script}"
         );
         assert_valid_bash(&script, "resumed task script");
+    }
+
+    /// `-` で始まるプロンプトは、`--` で区切らないと claude も codex もオプションと読んで
+    /// 起動に失敗する。区切るのは要るときだけにして、ほかの実行の引数は変えない。
+    #[test]
+    fn prompts_starting_with_a_hyphen_are_separated_from_the_options() {
+        let tmp = std::path::PathBuf::from("/tmp");
+        let launch = |command: &[&str], prompt: &str, output: OutputPipeline| {
+            let agent = agent_for_test("agent", command);
+            let task = ResolvedTarget {
+                prompt: prompt.to_string(),
+                ..target_for_test("/tmp/repo")
+            };
+            build_task_script(&task_ctx_for_test(1, &agent, &task, &tmp, output))
+        };
+        let claude = ["claude", "-p", "--verbose"];
+        let codex = ["codex", "exec", "--json"];
+        for (command, prompt, output, expected) in [
+            (
+                &claude[..],
+                "- review",
+                OutputPipeline::ClaudeStreamJson,
+                "'claude' '-p' '--verbose' '--' \"$(cat '/tmp/prompt.txt')\"",
+            ),
+            (
+                &codex[..],
+                "---\ntitle: review",
+                OutputPipeline::CodexJson,
+                "'codex' 'exec' '--json' '--' \"$(cat '/tmp/prompt.txt')\"",
+            ),
+            (
+                &codex[..2],
+                "-- review",
+                OutputPipeline::CodexRaw,
+                "'codex' 'exec' '--' \"$(cat '/tmp/prompt.txt')\"",
+            ),
+            // `-` で始まらなければ足さない
+            (
+                &claude[..],
+                "review - this",
+                OutputPipeline::ClaudeStreamJson,
+                "'claude' '-p' '--verbose' \"$(cat '/tmp/prompt.txt')\"",
+            ),
+            // 設定に `--` があれば二重にしない
+            (
+                &["claude", "-p", "--"][..],
+                "- review",
+                OutputPipeline::ClaudeStreamJson,
+                "'claude' '-p' '--' \"$(cat '/tmp/prompt.txt')\"",
+            ),
+            // ほかのエージェントが `--` を解釈するかは分からない
+            (
+                &["echo"][..],
+                "- review",
+                OutputPipeline::Raw,
+                "'echo' \"$(cat '/tmp/prompt.txt')\"",
+            ),
+        ] {
+            let script = launch(command, prompt, output);
+            assert!(script.contains(expected), "{prompt:?}: {script}");
+            assert!(!script.contains("'--' '--'"), "{prompt:?}: {script}");
+        }
+
+        // 再開では継続プロンプトを、切り替えた後の新しいセッションでは元のプロンプトを見る
+        let agent = agent_for_test("claude", &["claude", "-p"]);
+        let entry = saved_session();
+        for (original, continuation) in [("- review", "continue"), ("review", "- continue")] {
+            let task = ResolvedTarget {
+                prompt: original.to_string(),
+                ..target_for_test("/tmp/repo")
+            };
+            let mut ctx =
+                task_ctx_for_test(1, &agent, &task, &tmp, OutputPipeline::ClaudeStreamJson);
+            ctx.resume = Some(TaskResume {
+                entry: &entry,
+                prompt: continuation,
+                prompt_file: std::path::Path::new("/tmp/resume-prompt.txt"),
+            });
+            let script = build_task_script(&ctx);
+            let separator = |prompt: &str| if prompt.starts_with('-') { " '--'" } else { "" };
+            for expected in [
+                format!(
+                    "'claude' '-p' '--resume' '{SESSION}'{} \"$(cat '/tmp/resume-prompt.txt')\"",
+                    separator(continuation)
+                ),
+                format!(
+                    "'claude' '-p'{} \"$(cat '/tmp/prompt.txt')\"",
+                    separator(original)
+                ),
+            ] {
+                assert!(script.contains(&expected), "{expected}: {script}");
+            }
+        }
     }
 
     /// 生成したタスクスクリプトを偽の claude / token-burn で実際に走らせる。
@@ -2350,6 +2483,7 @@ mod tests {
             save_interrupted: true,
             resume: Some(TaskResume {
                 entry: &entry,
+                prompt: "continue please",
                 prompt_file: &resume_prompt,
             }),
             discard_session: None,
@@ -2418,7 +2552,7 @@ mod tests {
             prompts, "continue please\n",
             "再開には継続プロンプトだけを送る"
         );
-        assert!(calls.starts_with("mark claude "), "{calls}");
+        assert!(calls.starts_with("mark -- claude "), "{calls}");
         assert!(!calls.contains("resume-entry"), "{calls}");
         assert_eq!(marker_names(&tmp), vec!["done-1"]);
     }
@@ -2434,11 +2568,12 @@ mod tests {
         let lines: Vec<&str> = calls.lines().collect();
         assert_eq!(lines.len(), 2, "{calls}");
         assert!(
-            lines[0].starts_with("resume-entry forget claude ")
-                && lines[0].ends_with(&format!("--session {SESSION}")),
+            lines[0].starts_with(&format!(
+                "resume-entry forget --session {SESSION} -- claude "
+            )),
             "{calls}"
         );
-        assert!(lines[1].starts_with("mark claude "), "{calls}");
+        assert!(lines[1].starts_with("mark -- claude "), "{calls}");
         assert_eq!(marker_names(&tmp), vec!["done-1"]);
         // 試行ごとにログを分ける
         assert!(tmp.path().join("run/0001_repo.jsonl").exists());
@@ -2474,9 +2609,9 @@ mod tests {
         assert_eq!(prompts, "continue please\n", "新規セッションは起動しない");
         assert_eq!(calls.lines().count(), 1, "{calls}");
         let save = calls.lines().next().unwrap();
-        assert!(save.starts_with("resume-entry save claude "), "{save}");
+        assert!(save.starts_with("resume-entry save --jsonl "), "{save}");
         assert!(
-            save.contains("--jsonl ") && save.contains("run/0001_repo.jsonl"),
+            save.contains("run/0001_repo.jsonl") && save.contains(" -- claude "),
             "{save}"
         );
         assert!(save.contains("prompt-1.txt"), "{save}");
@@ -2493,7 +2628,7 @@ mod tests {
         // 起動前の一時的な失敗（75）だけで、それ以外の終了コード（ここでは 1）は数える。
         let (tmp, calls, _) = run_resumed_task("CRASH", "unused");
         assert_eq!(calls.lines().count(), 1, "{calls}");
-        assert!(calls.starts_with("resume-entry fail claude "), "{calls}");
+        assert!(calls.starts_with("resume-entry fail --session "), "{calls}");
         assert_eq!(marker_names(&tmp), vec!["error-1", "failed-1"]);
     }
 
@@ -2532,7 +2667,7 @@ mod tests {
         let lines: Vec<&str> = calls.lines().collect();
         assert_eq!(lines.len(), 1, "{calls}");
         assert!(
-            lines[0].starts_with("resume-entry forget claude "),
+            lines[0].starts_with("resume-entry forget --session "),
             "{calls}"
         );
         assert_eq!(marker_names(&tmp), vec!["error-1", "retry-1"]);
@@ -2558,6 +2693,7 @@ mod tests {
         let mut ctx = task_ctx_for_test(4, &agent, &task, &tmp, OutputPipeline::ClaudeStreamJson);
         ctx.resume = Some(TaskResume {
             entry: &entry,
+            prompt: "continue please",
             prompt_file: std::path::Path::new("/tmp/resume-prompt.txt"),
         });
         let script = build_task_script(&ctx);
@@ -2600,8 +2736,7 @@ mod tests {
         let (tmp, calls, _) = run_resumed_task("FAIL", "unused");
         assert_eq!(calls.lines().count(), 1, "{calls}");
         assert!(
-            calls.starts_with("resume-entry fail claude ")
-                && calls.trim_end().ends_with(&format!("--session {SESSION}")),
+            calls.starts_with(&format!("resume-entry fail --session {SESSION} -- claude ")),
             "{calls}"
         );
         assert_eq!(marker_names(&tmp), vec!["error-1", "failed-1"]);
@@ -2737,7 +2872,7 @@ mod tests {
         }
         let (tmp, calls, stdin_seen) = run_agent_task(OutputPipeline::CodexJson, 0, 0);
         assert_eq!(stdin_seen, "", "codex にペインのキー入力を渡してはいけない");
-        assert!(calls.starts_with("mark codex "), "{calls}");
+        assert!(calls.starts_with("mark -- codex "), "{calls}");
         assert_eq!(marker_names(&tmp), vec!["done-1"]);
         // 生の JSONL は .jsonl に、整形後の出力は .log に残る
         let raw = std::fs::read_to_string(tmp.path().join("run/0001_repo.jsonl")).unwrap();
@@ -2767,7 +2902,7 @@ mod tests {
         }
         let (tmp, calls, stdin_seen) = run_agent_task(OutputPipeline::CodexRaw, 0, 0);
         assert_eq!(stdin_seen, "", "codex にペインのキー入力を渡してはいけない");
-        assert!(calls.starts_with("mark codex "), "{calls}");
+        assert!(calls.starts_with("mark -- codex "), "{calls}");
         assert_eq!(marker_names(&tmp), vec!["done-1"]);
         assert!(
             !tmp.path().join("run/0001_repo.jsonl").exists(),
