@@ -13,8 +13,11 @@ use crate::format_stream::tools::metadata::{
     tool_result_meta_metadata, tool_result_metadata, tool_result_string_summary,
 };
 use crate::format_stream::util::{
-    extract_tool_result_summary, subagent_attribution, truncate_inline,
+    extract_tool_result_summary, subagent_attribution, tool_result_text, truncate_inline,
 };
+
+/// 何も出力しなかった Bash の結果として Claude Code が入れる文。
+const EMPTY_BASH_OUTPUT: &str = "(Bash completed with no output)";
 
 /// 合成 user メッセージのうち、フック差し戻しを示す第 1 行の目印。
 /// 実データは `"Stop hook feedback:\n⏱ Stop hook timed out after 120s: cargo"`。
@@ -44,7 +47,10 @@ pub(crate) fn handle_tool_result_event(
         let name = truncate_inline(raw_name, 80);
         let is_error = item["is_error"].as_bool().unwrap_or(false);
         let owner = subagent_attribution(value);
-        let metadata = build_metadata(value, id, is_error);
+        let mut metadata = build_metadata(value, id, is_error);
+        if metadata.is_empty() && !is_error {
+            metadata = plain_output_summary(value, raw_name, &item["content"]);
+        }
 
         if is_error {
             // エラー内容のサマリーがある場合は併記する
@@ -176,6 +182,36 @@ fn split_hook_feedback(text: &str) -> Option<(String, String)> {
         detail
     };
     Some((label, detail))
+}
+
+/// 構造化した `tool_use_result` を持たない Bash の結果について、出力の先頭を補う。
+///
+/// サブエージェントの中で成功したツールの結果には `tool_use_result` が付かない（実データの
+/// Bash で 634 件中 633 件）。メインループの完了行には `[stdout:...]` が出るのに、
+/// サブエージェントの完了行は `✓ Bash @<タスク名>` だけで、テストやビルドが何を返したのかを
+/// 追えなかった。出力は `message.content` にあるので、そこから取る。背景で起動したときの
+/// 案内のように標準出力ではない文も入るため、`stdout:` ではなく `result:` と書く。
+///
+/// ほかのツールでは補わない。Read はファイルの中身、Edit / Write / Skill は決まった文で、
+/// どれも開始行（`🔧`）に出ている内容の繰り返しになる。
+fn plain_output_summary(
+    value: &serde_json::Value,
+    tool_name: &str,
+    content: &serde_json::Value,
+) -> String {
+    if !value["tool_use_result"].is_null() || !tool_name.eq_ignore_ascii_case("bash") {
+        return String::new();
+    }
+    let output = tool_result_text(content);
+    if output.trim() == EMPTY_BASH_OUTPUT {
+        return String::new();
+    }
+    let summary = truncate_inline(&output, 70);
+    if summary.is_empty() {
+        String::new()
+    } else {
+        format!(" [result:{summary}]")
+    }
 }
 
 /// 完了行に付ける `[...]` 形式の補足を組み立てる。補足が無ければ空文字を返す。

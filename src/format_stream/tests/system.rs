@@ -729,3 +729,207 @@ fn ui_log_without_plugin_or_text() {
         ""
     );
 }
+
+/// 拒否されて別モデルでも再試行しなかった場合。ターンはここで終わるので、モデルとカテゴリを
+/// 残す。拒否された内容と説明は出さない。
+#[test]
+fn model_refusal_without_fallback_shows_the_model_and_category() {
+    let out = render(
+        r#"{"type":"system","subtype":"model_refusal_no_fallback","original_model":"claude-opus-5-5[1m]","request_id":"req_1","api_refusal_category":"cyber","api_refusal_explanation":"long policy text","content":"refused body"}"#,
+    );
+    assert_eq!(
+        out,
+        "\x1b[33m  \u{26a0} Model refused without a fallback: claude-opus-5-5 (category:cyber)\x1b[0m\n"
+    );
+    // モデル名もカテゴリも無くても、拒否で終わった事実は残す。
+    assert_eq!(
+        render(
+            r#"{"type":"system","subtype":"model_refusal_no_fallback","api_refusal_category":null}"#
+        ),
+        "\x1b[33m  \u{26a0} Model refused without a fallback: ?\x1b[0m\n"
+    );
+}
+
+/// 最後の result の後に届き、終了コードは 0 のままになる。会話の記録が欠けたときだけ、
+/// 再開への影響を書く。
+#[test]
+fn session_writes_lost_tells_what_was_lost_and_the_effect_on_resuming() {
+    let out = render(
+        r#"{"type":"system","subtype":"session_writes_lost","error_code":"ENOSPC","lost":["transcript","global_config"],"transcript_session_ids":["s1"]}"#,
+    );
+    assert_eq!(
+        out,
+        "\x1b[31m  \u{26a0} Session writes lost (ENOSPC): transcript, global_config \u{2014} resuming this session may miss part of the conversation\x1b[0m\n"
+    );
+    let config_only = render(
+        r#"{"type":"system","subtype":"session_writes_lost","error_code":"EDQUOT","lost":["global_config"]}"#,
+    );
+    assert_eq!(
+        config_only,
+        "\x1b[31m  \u{26a0} Session writes lost (EDQUOT): global_config\x1b[0m\n"
+    );
+    // 詳細が読めなくても、失われた事実は残す。
+    assert_eq!(
+        render(r#"{"type":"system","subtype":"session_writes_lost","lost":[7,""]}"#),
+        "\x1b[31m  \u{26a0} Session writes lost\x1b[0m\n"
+    );
+}
+
+/// 圧縮の失敗だけを出す。開始（`compacting`）・成功・リクエスト中の通知は出さない。
+#[test]
+fn status_reports_only_a_failed_compaction() {
+    let failed = render(
+        r#"{"type":"system","subtype":"status","status":null,"compact_result":"failed","compact_error":"prompt is\ntoo long"}"#,
+    );
+    assert_eq!(
+        failed,
+        "\x1b[33m  \u{26a0} Context compaction failed: prompt is too long\x1b[0m\n"
+    );
+    assert_eq!(
+        render(r#"{"type":"system","subtype":"status","status":null,"compact_result":"failed"}"#),
+        "\x1b[33m  \u{26a0} Context compaction failed\x1b[0m\n"
+    );
+    for silent in [
+        r#"{"type":"system","subtype":"status","status":"requesting"}"#,
+        r#"{"type":"system","subtype":"status","status":"compacting"}"#,
+        r#"{"type":"system","subtype":"status","status":null,"compact_result":"success"}"#,
+    ] {
+        assert_eq!(render(silent), "", "{silent}");
+    }
+}
+
+/// 使用量の上限を CLI 自身が待つ間は何も届かない。何をいつまで待つのかを残す。
+#[test]
+fn api_retry_explains_a_long_wait() {
+    let now = chrono::Local::now().timestamp();
+    let waiting = render(
+        &serde_json::json!({
+            "type": "system", "subtype": "api_retry", "attempt": 1, "max_retries": 10,
+            "retry_delay_ms": 7_500_000, "error_status": 429, "error": "rate_limit",
+            "usage_limit": {"rate_limit_type": "five_hour", "resets_at": now + 7_500}
+        })
+        .to_string(),
+    );
+    assert!(
+        waiting.contains(
+            "API retry 1/10: rate_limit (429) \u{2014} waiting for the five_hour limit (resets "
+        ),
+        "{waiting:?}"
+    );
+    assert!(
+        waiting.contains("), next attempt in 2h 5m 0s\x1b[0m"),
+        "{waiting:?}"
+    );
+
+    // 上限の種類が分からなくても、上限を待っていることは書く。
+    let unnamed = render(
+        r#"{"type":"system","subtype":"api_retry","attempt":1,"max_retries":10,"error_status":429,"error":"rate_limit","usage_limit":{}}"#,
+    );
+    assert!(
+        unnamed.ends_with("(429) \u{2014} waiting for the usage limit\x1b[0m\n"),
+        "{unnamed:?}"
+    );
+
+    // 応答が返らなかったときは、エラー名が無くても待った時間を書く。
+    let silent = render(
+        r#"{"type":"system","subtype":"api_retry","attempt":1,"max_retries":1,"retry_delay_ms":500,"error_status":null,"error":"unknown","no_response":{"waited_ms":90000,"retry_wait_ms":180000}}"#,
+    );
+    assert_eq!(
+        silent,
+        "\x1b[33m  \u{26a0} API retry 1/1 \u{2014} no response for 1m 30s\x1b[0m\n"
+    );
+}
+
+/// 数秒の待ちはどのリトライにも付くので書かない。10 秒以上の待ちだけを書く。
+#[test]
+fn api_retry_shows_the_delay_only_from_ten_seconds() {
+    let retry = |delay_ms: u64| {
+        render(&format!(
+            r#"{{"type":"system","subtype":"api_retry","attempt":3,"max_retries":10,"retry_delay_ms":{delay_ms},"error_status":529,"error":"overloaded"}}"#
+        ))
+    };
+    assert_eq!(
+        retry(9_999),
+        "\x1b[33m  \u{26a0} API retry 3/10: overloaded (529)\x1b[0m\n"
+    );
+    assert_eq!(
+        retry(10_000),
+        "\x1b[33m  \u{26a0} API retry 3/10: overloaded (529) \u{2014} next attempt in 10s\x1b[0m\n"
+    );
+}
+
+/// 実行が止まる案内と警告は、通常の案内に紛れないよう警告として出す。
+#[test]
+fn informational_warnings_and_stops_stand_out() {
+    let stops = render(
+        r#"{"type":"system","subtype":"informational","level":"info","content":"Stop hook denied continuation","prevent_continuation":true}"#,
+    );
+    assert_eq!(
+        stops,
+        "\x1b[33m  \u{26a0} Notice (execution stops): Stop hook denied continuation\x1b[0m\n"
+    );
+    let warning = render(
+        r#"{"type":"system","subtype":"informational","level":"warning","content":"context is almost full"}"#,
+    );
+    assert_eq!(
+        warning,
+        "\x1b[33m  \u{26a0} Notice: context is almost full\x1b[0m\n"
+    );
+    let notice = render(
+        r#"{"type":"system","subtype":"informational","level":"notice","content":"plain","prevent_continuation":false}"#,
+    );
+    assert_eq!(notice, "\x1b[2m  \u{2139} Notice: plain\x1b[0m\n");
+    assert_eq!(
+        render(
+            r#"{"type":"system","subtype":"informational","content":" ","prevent_continuation":true}"#
+        ),
+        ""
+    );
+}
+
+/// 再開したプロセスが前のプロセスの未完了タスクを閉じた通知には、その理由を添える。
+#[test]
+fn task_notification_tells_why_a_resumed_process_closed_the_task() {
+    let out = render(
+        r#"{"type":"system","subtype":"task_notification","task_id":"t1","status":"stopped","reason":"unfinished_at_resume","task_type":"local_agent","summary":"Review the parser"}"#,
+    );
+    assert_eq!(
+        out,
+        "\x1b[33m  \u{23f9} Task stopped: Review the parser (unfinished_at_resume)\x1b[0m\n"
+    );
+}
+
+/// 成功したフックの案内（`systemMessage`）は、生の JSON ではなく本文を出す。
+#[test]
+fn hook_system_message_is_shown_as_text() {
+    let out = render(
+        r#"{"type":"system","subtype":"hook_response","hook_name":"SessionStart:startup","hook_event":"SessionStart","output":"{\"systemMessage\": \"Removed 22 unused tools\\nfrom this session\", \"suppressOutput\": true}\n","stdout":"","stderr":"","exit_code":0,"outcome":"success"}"#,
+    );
+    assert_eq!(
+        out,
+        "\x1b[2m  \u{2139} Hook SessionStart:startup: Removed 22 unused tools from this session\x1b[0m\n"
+    );
+}
+
+/// 実行を止める指示・失敗・本文の無い案内は、案内として畳まずに従来どおり出力を見せる。
+#[test]
+fn hook_system_message_does_not_hide_a_stop_or_a_failure() {
+    for output in [
+        r#"{\"continue\":false,\"systemMessage\":\"stop here\"}"#,
+        r#"{\"decision\":\"block\",\"systemMessage\":\"stop here\"}"#,
+        r#"{\"systemMessage\":\" \"}"#,
+    ] {
+        let out = render(&format!(
+            r#"{{"type":"system","subtype":"hook_response","hook_name":"Stop","output":"{output}","stdout":"","stderr":"","exit_code":0,"outcome":"success"}}"#
+        ));
+        assert!(
+            out.contains("\u{26a0} Hook Stop (outcome:success"),
+            "{out:?}"
+        );
+        assert!(out.contains("systemMessage"), "{out:?}");
+    }
+    let failed = render(
+        r#"{"type":"system","subtype":"hook_response","hook_name":"Stop","output":"{\"systemMessage\":\"x\"}","stdout":"","stderr":"","exit_code":1,"outcome":"error"}"#,
+    );
+    assert!(failed.contains("outcome:error"), "{failed:?}");
+}

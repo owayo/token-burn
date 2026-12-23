@@ -168,6 +168,33 @@ fn process_tool_progress_shows_elapsed_time() {
     assert!(clean.contains("Bash running (1h 0m 0s)"));
 }
 
+/// 並列に動くと同じ `Bash running` が何本も並ぶので、ツールに付けられた説明を添える。
+#[test]
+fn process_tool_progress_shows_the_tool_description() {
+    let input = r#"{"type":"tool_progress","tool_name":"Bash","tool_use_id":"tool_1-heartbeat-0","elapsed_time_seconds":60,"heartbeat":true,"description":"Run the full Rust\ntest suite"}"#;
+    assert_eq!(
+        run_process(input),
+        "\x1b[2m  \u{23f1} Bash running (1m 0s) \u{2014} Run the full Rust test suite\x1b[0m\n"
+    );
+}
+
+/// サブエージェントの API リトライは、どのタスクが待たされているのかと共に警告として出す。
+#[test]
+fn process_tool_progress_shows_a_subagent_api_retry() {
+    let input = r#"{"type":"tool_progress","tool_name":"Agent","tool_use_id":"tool_1","elapsed_time_seconds":120,"description":"Review the parser","subagent_retry":{"agent_id":"a1","attempt":3,"max_retries":10,"retry_delay_ms":4000,"error_status":529,"error_category":"overloaded"}}"#;
+    assert_eq!(
+        run_process(input),
+        "\x1b[33m  \u{23f1} Agent running (2m 0s, API retry 3/10: overloaded 529) \u{2014} Review the parser\x1b[0m\n"
+    );
+    // HTTP 応答の無い失敗（`error_status: null`）と、項目の欠けた通知。
+    let without_status = r#"{"type":"tool_progress","tool_name":"Agent","elapsed_time_seconds":5,"subagent_retry":{"attempt":1,"error_status":null,"error_category":"network"}}"#;
+    assert!(
+        run_process(without_status).contains("Agent running (5s, API retry 1: network)"),
+        "{}",
+        run_process(without_status)
+    );
+}
+
 #[test]
 fn process_tool_progress_ignores_incomplete_events() {
     let input = [
@@ -770,6 +797,65 @@ fn tool_result_from_subagent_shows_task_attribution() {
     .join("\n");
     let clean = strip_ansi(&run_process(&input));
     assert!(clean.contains("Bash @registry/HTTP/OSVレビュー"), "{clean}");
+}
+
+/// サブエージェントの成功した結果には `tool_use_result` が付かない。Bash の出力は
+/// `message.content` から補い、出力が無いとき・Bash 以外・失敗のときは補わない。
+#[test]
+fn subagent_bash_result_shows_the_output_from_the_content() {
+    let subagent_result = |tool: &str, content: &str, is_error: bool| {
+        let input = [
+            serde_json::json!({
+                "type": "assistant", "parent_tool_use_id": "t_agent", "task_description": "review",
+                "message": {"id": "m1", "content": [
+                    {"type": "tool_use", "id": "t_sub", "name": tool, "input": {}}
+                ]}
+            })
+            .to_string(),
+            serde_json::json!({
+                "type": "user", "parent_tool_use_id": "t_agent", "task_description": "review",
+                "message": {"content": [
+                    {"type": "tool_result", "tool_use_id": "t_sub", "is_error": is_error, "content": content}
+                ]}
+            })
+            .to_string(),
+        ]
+        .join("\n");
+        strip_ansi(&run_process(&input))
+            .lines()
+            .last()
+            .unwrap_or_default()
+            .to_string()
+    };
+
+    assert_eq!(
+        subagent_result(
+            "Bash",
+            "running 3 tests\n\ntest result: \u{1b}[32mok\u{1b}[0m. 3 passed",
+            false
+        ),
+        "  \u{2713} Bash @review [result:running 3 tests test result: ok. 3 passed]"
+    );
+    let long = subagent_result("Bash", &"x".repeat(500), false);
+    assert!(
+        long.ends_with(&format!("[result:{}...]", "x".repeat(67))),
+        "{long}"
+    );
+    for silent in ["(Bash completed with no output)", "", " \n "] {
+        assert_eq!(
+            subagent_result("Bash", silent, false),
+            "  \u{2713} Bash @review",
+            "{silent:?}"
+        );
+    }
+    assert_eq!(
+        subagent_result("Read", "1\tfile body", false),
+        "  \u{2713} Read @review"
+    );
+    assert_eq!(
+        subagent_result("Bash", "Exit code 1", true),
+        "  \u{2717} Bash @review \u{2014} Exit code 1"
+    );
 }
 
 #[test]

@@ -110,6 +110,43 @@ fn allowed_details_keep_the_overage_reset_time_intact() {
     assert!(clean.contains("five_hour"), "枠名も残るべき: {clean}");
 }
 
+/// 警告が出る前でも、枠をどこまで使っているかを同じ行に出す（実データでは週次枠の 72%）。
+#[test]
+fn allowed_row_shows_the_utilization_of_each_window() {
+    let input = r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","rateLimitType":"five_hour","resetsAt":1776009600,"unifiedWindows":{"five_hour":{"utilization":0.13,"resetsAt":1776009600},"seven_day":{"utilization":0.72,"resetsAt":1776400000}}}}"#;
+    let clean = strip_ansi(&run_process(input));
+    assert!(
+        clean.contains("allowed (five_hour) [5h 13% / 7d 72%] resets "),
+        "{clean}"
+    );
+}
+
+/// 使用率しか無いイベントは高頻度に届き得るので、それだけを理由に行を増やさない。
+#[test]
+fn allowed_utilization_alone_does_not_add_a_row() {
+    let input = r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","rateLimitType":"seven_day","unifiedWindows":{"seven_day":{"utilization":0.72}}}}"#;
+    assert_eq!(run_process(input), "");
+}
+
+/// チームで共有する予算を使い切った拒否は、本人の上限に達したのと区別する。長い補足が
+/// 重なっても、末尾の復旧日時は切り詰めない。
+#[test]
+fn rejected_row_names_the_limit_scope_without_losing_the_reset_time() {
+    let input = r#"{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","rateLimitType":"overage","overageStatus":"allowed_warning","isUsingOverage":true,"overageDisabledReason":"seat_tier_zero_credit_limit","limitScope":"group_pool","overageResetsAt":1777000000}}"#;
+    let clean = strip_ansi(&run_process(input));
+    let expected = chrono::DateTime::from_timestamp(1_777_000_000, 0)
+        .expect("固定値のタイムスタンプは常に変換できる")
+        .with_timezone(&chrono::Local)
+        .format("%m/%d %H:%M")
+        .to_string();
+    assert!(
+        clean.contains(&format!(
+            "(overage:allowed_warning using_overage reason:seat_tier_zero_credit_limit scope:group_pool overage_resets:{expected})"
+        )),
+        "{clean}"
+    );
+}
+
 #[test]
 fn process_rate_limit_event_breaks_open_text_line() {
     // 実ログではテキスト delta の単語途中に rate_limit_event が到着する。通知を直接

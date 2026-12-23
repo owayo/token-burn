@@ -21,6 +21,14 @@ const GATING_WINDOWS: [(&str, &str); 2] = [("five_hour", "5h"), ("seven_day", "7
 /// 追加課金枠を指す `rateLimitType` の値。
 const OVERAGE_TYPE: &str = "overage";
 
+/// overage（超過枠）の補足に割り当てる最大の文字数。
+///
+/// 公式の型定義にある値の組み合わせは、最長でも 116 文字に収まる（`overage:allowed_warning
+/// using_overage reason:seat_tier_zero_credit_limit scope:group_pool overage_resets:10/01 10:40`）。
+/// 80 文字で切ると、長い理由が付いたときに末尾の復旧日時が欠ける。上限そのものは、壊れた
+/// 長い値で行を埋めないために残す。
+const OVERAGE_DETAILS_MAX_CHARS: usize = 120;
+
 /// 停止判定に使える枠の実測値。
 struct GatingWindow {
     /// `unifiedWindows` のキー（`five_hour` 等）。停止理由の表示に使う。
@@ -99,7 +107,7 @@ pub(crate) fn handle_rate_limit_event(
                     if status == "allowed_warning" {
                         write_warning(out, info, &windows)?;
                     } else {
-                        write_allowed(out, info)?;
+                        write_allowed(out, info, &windows)?;
                     }
                 }
             }
@@ -374,7 +382,16 @@ fn write_warning(
 }
 
 /// `allowed`（警告閾値未満）の補足情報を書く。補足が何も無ければ何も書かない。
-fn write_allowed(out: &mut impl Write, info: &serde_json::Value) -> Result<()> {
+///
+/// 警告が出る前でも、枠をどこまで使っているかは次の実行を始めるかどうかの判断材料になる。
+/// 行を出すときは、警告や自動停止の行と同じ形で枠ごとの使用率を添える（実データでは
+/// 週次枠が 72% → 73% と進んでいたのに、リセット時刻しか出ていなかった）。使用率だけを
+/// 理由に行は増やさない（1 セッションで 480 件届いた版がある）。
+fn write_allowed(
+    out: &mut impl Write,
+    info: &serde_json::Value,
+    windows: &[GatingWindow],
+) -> Result<()> {
     let limit_type = info["rateLimitType"].as_str().unwrap_or("");
     let resets_at = format_resets_at(info);
     let extras = format_overage_details(info);
@@ -390,7 +407,8 @@ fn write_allowed(out: &mut impl Write, info: &serde_json::Value) -> Result<()> {
     // フィールドで、真っ先に消えては意味が無いうえ、残った `10/` は日付とも時刻とも
     // 読める断片になって誤読を増やす。他の経路（`wrap_overage_details`）も枠名を
     // 予算の外へ置いているので、そちらへ揃える。
-    let extras = truncate_str(&extras, 80);
+    let extras = truncate_str(&extras, OVERAGE_DETAILS_MAX_CHARS);
+    let usage = breakdown_suffix(windows, true);
     let details = if limit_type.is_empty() {
         extras
     } else if extras.is_empty() {
@@ -401,14 +419,14 @@ fn write_allowed(out: &mut impl Write, info: &serde_json::Value) -> Result<()> {
     if details.is_empty() {
         writeln!(
             out,
-            "\x1b[2m  \u{2139} Rate limit status: allowed{}\x1b[0m",
-            resets_at
+            "\x1b[2m  \u{2139} Rate limit status: allowed{}{}\x1b[0m",
+            usage, resets_at
         )?;
     } else {
         writeln!(
             out,
-            "\x1b[2m  \u{2139} Rate limit status: allowed ({}){}\x1b[0m",
-            details, resets_at
+            "\x1b[2m  \u{2139} Rate limit status: allowed ({}){}{}\x1b[0m",
+            details, usage, resets_at
         )?;
     }
     Ok(())
@@ -449,7 +467,7 @@ fn wrap_overage_details(info: &serde_json::Value) -> String {
     if details.is_empty() {
         String::new()
     } else {
-        format!(" ({})", truncate_str(&details, 80))
+        format!(" ({})", truncate_str(&details, OVERAGE_DETAILS_MAX_CHARS))
     }
 }
 
@@ -474,6 +492,13 @@ fn format_overage_details(info: &serde_json::Value) -> String {
     {
         parts.push(format!("reason:{reason}"));
     }
+    // どの範囲の上限で止まったか。`group_pool` はチームで共有する予算を使い切った状態で、
+    // 書かないと本人の月次の上限に達したように見える（公式の型定義の説明）。
+    if let Some(scope) = info["limitScope"].as_str()
+        && !scope.is_empty()
+    {
+        parts.push(format!("scope:{scope}"));
+    }
     if let Some(overage_resets) = format_timestamp_clock(info, "overageResetsAt") {
         parts.push(format!("overage_resets:{overage_resets}"));
     }
@@ -488,7 +513,7 @@ pub(crate) fn format_resets_at(info: &serde_json::Value) -> String {
 }
 
 /// Unix タイムスタンプを ` resets <時刻>` の接尾辞へ整形する。`None` なら空文字列。
-fn format_reset_suffix(ts: Option<i64>) -> String {
+pub(crate) fn format_reset_suffix(ts: Option<i64>) -> String {
     ts.and_then(format_clock)
         .map(|time| format!(" resets {time}"))
         .unwrap_or_default()

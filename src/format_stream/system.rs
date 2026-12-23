@@ -1,11 +1,13 @@
 //! `system` イベント（サブエージェント進捗・通知・完了通知・文脈圧縮・API リトライ・
-//! モデルフォールバック・フック診断）の表示を担うモジュール。`handle_system_event` は
+//! モデルの拒否・フック診断・保存の失敗）の表示を担うモジュール。`handle_system_event` は
 //! subtype ごとに `write_*` ヘルパーへディスパッチする薄い入口。
 
 use anyhow::Result;
 use std::collections::HashMap;
 use std::io::Write;
 
+use crate::format_stream::rate_limit::format_reset_suffix;
+use crate::format_stream::tools::progress::format_elapsed;
 use crate::format_stream::util::{
     first_non_empty_string, format_millis_as_seconds, format_number, normalize_model_name,
     truncate_inline, truncate_str,
@@ -55,11 +57,17 @@ pub(crate) fn handle_system_event(
         "permission_denied" => write_permission_denied(v, out)?,
         "api_retry" => write_api_retry(v, out)?,
         "model_refusal_fallback" => write_model_refusal_fallback(v, out)?,
+        "model_refusal_no_fallback" => write_model_refusal_no_fallback(v, out)?,
+        "session_writes_lost" => write_session_writes_lost(v, out)?,
         "hook_progress" | "hook_response" => {
             handle_hook_output(v, out)?;
         }
+        "status" if v["compact_result"].as_str() == Some("failed") => {
+            write_compaction_failure(v, out)?;
+        }
         "status" | "thinking_tokens" => {
-            // 実データで高頻度に出る内部ステータス系イベントは表示しない。
+            // 実データで高頻度に出る内部ステータス系イベントは表示しない（文脈の圧縮の
+            // 失敗だけは上で出す。成功は compact_boundary が前後のトークン数と共に伝える）。
             // status:requesting はリクエスト状態の通知、thinking_tokens はセッション
             // 累積の推定トークン数（estimated_tokens / estimated_tokens_delta）であり、
             // いずれも表示するとノイズになる。思考中の進捗は thinking_delta のドット
@@ -213,6 +221,86 @@ fn write_model_refusal_fallback(v: &serde_json::Value, out: &mut impl Write) -> 
         truncate_inline(original, 40),
         truncate_inline(fallback, 40),
         category
+    )?;
+    Ok(())
+}
+
+/// `model_refusal_no_fallback`: モデルが応答を拒否し、別のモデルでの再試行もしなかった
+/// ことを表示する。ターンはここで終わる。
+///
+/// 拒否された内容とその説明（`content` / `api_refusal_explanation`）を出さないのは
+/// [`write_model_refusal_fallback`] と同じ。
+fn write_model_refusal_no_fallback(v: &serde_json::Value, out: &mut impl Write) -> Result<()> {
+    let model = normalize_model_name(v["original_model"].as_str().unwrap_or(""));
+    let model = if model.is_empty() { "?" } else { model };
+    let category = v["api_refusal_category"].as_str().unwrap_or("");
+    let category = if category.is_empty() {
+        String::new()
+    } else {
+        format!(" (category:{})", truncate_inline(category, 30))
+    };
+    writeln!(
+        out,
+        "\x1b[33m  \u{26a0} Model refused without a fallback: {}{}\x1b[0m",
+        truncate_inline(model, 40),
+        category
+    )?;
+    Ok(())
+}
+
+/// `session_writes_lost`: ディスクの空きや割り当ての不足で、セッションの記録か設定を保存
+/// できなかったことを表示する。
+///
+/// 最後の `result` の後に 1 度だけ届き、終了コードは 0 のままなので、出さないと正常に
+/// 終わったようにしか見えない。会話の記録（`transcript`）が欠けると、そのセッションを
+/// 再開しても会話の一部が抜けている。
+fn write_session_writes_lost(v: &serde_json::Value, out: &mut impl Write) -> Result<()> {
+    let code = v["error_code"].as_str().unwrap_or("");
+    let code = if code.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", truncate_inline(code, 20))
+    };
+    let lost: Vec<String> = v["lost"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|item| item.as_str())
+        .filter(|item| !item.is_empty())
+        .take(5)
+        .map(|item| truncate_inline(item, 30))
+        .collect();
+    let detail = if lost.is_empty() {
+        String::new()
+    } else {
+        format!(": {}", lost.join(", "))
+    };
+    let consequence = if lost.iter().any(|item| item == "transcript") {
+        " \u{2014} resuming this session may miss part of the conversation"
+    } else {
+        ""
+    };
+    writeln!(
+        out,
+        "\x1b[31m  \u{26a0} Session writes lost{code}{detail}{consequence}\x1b[0m"
+    )?;
+    Ok(())
+}
+
+/// `status` の `compact_result:"failed"`: 文脈の圧縮に失敗したことを表示する。
+///
+/// 圧縮できないまま文脈が上限に達すると、実行はそこで進めなくなる。成功したときの
+/// `compact_boundary` は出るので、失敗だけが何も残らなかった。
+fn write_compaction_failure(v: &serde_json::Value, out: &mut impl Write) -> Result<()> {
+    let error = truncate_inline(v["compact_error"].as_str().unwrap_or(""), 160);
+    let error = if error.is_empty() {
+        String::new()
+    } else {
+        format!(": {error}")
+    };
+    writeln!(
+        out,
+        "\x1b[33m  \u{26a0} Context compaction failed{error}\x1b[0m"
     )?;
     Ok(())
 }
@@ -540,9 +628,23 @@ fn write_notification(v: &serde_json::Value, out: &mut impl Write) -> Result<()>
 }
 
 /// Claude Code がフック等から受け取った案内を、本文と独立した 1 行で表示する。
+///
+/// `prevent_continuation` は、この案内の後に実行が止まることを示す（Stop フックが続行を
+/// 認めなかったときなど）。止まった理由はここにしか無いので、`level:"warning"` と同じく
+/// 警告として目立たせる。
 fn write_informational(v: &serde_json::Value, out: &mut impl Write) -> Result<()> {
     let text = truncate_inline(v["content"].as_str().unwrap_or(""), 160);
-    if !text.trim().is_empty() {
+    if text.trim().is_empty() {
+        return Ok(());
+    }
+    if v["prevent_continuation"].as_bool() == Some(true) {
+        writeln!(
+            out,
+            "\x1b[33m  \u{26a0} Notice (execution stops): {text}\x1b[0m"
+        )?;
+    } else if v["level"].as_str() == Some("warning") {
+        writeln!(out, "\x1b[33m  \u{26a0} Notice: {text}\x1b[0m")?;
+    } else {
         writeln!(out, "\x1b[2m  \u{2139} Notice: {text}\x1b[0m")?;
     }
     Ok(())
@@ -574,7 +676,15 @@ fn write_ui_log(v: &serde_json::Value, out: &mut impl Write) -> Result<()> {
     Ok(())
 }
 
+/// この時間以上待つ API リトライだけ、次の試行までの時間を書く。数秒の待ちは毎回の
+/// リトライに付くので、書くと行が長くなるだけで得るものが無い。
+const RETRY_DELAY_SHOWN_FROM_SECS: u64 = 10;
+
 /// `api_retry`: API リトライの試行回数とエラー情報を表示する。
+///
+/// 使用量の上限に達したときは、リセットまで Claude Code 自身が待つことがある（公式の
+/// 型定義によれば 1 回の待ちは最長 6 時間）。その間は何も届かないので、何を待っていて、
+/// いつまで待つのかを書かないと、止まっているのと見分けがつかない。
 fn write_api_retry(v: &serde_json::Value, out: &mut impl Write) -> Result<()> {
     let attempt = v["attempt"].as_u64().unwrap_or(0);
     let max_retries = v["max_retries"].as_u64().unwrap_or(0);
@@ -583,26 +693,66 @@ fn write_api_retry(v: &serde_json::Value, out: &mut impl Write) -> Result<()> {
         .as_u64()
         .map(|s| format!(" ({})", s))
         .unwrap_or_default();
+    let wait = api_retry_wait_suffix(v);
     // 実データには error フィールドの無い api_retry がある。"unknown" を補うと
     // それ自体がエラー名のように見えて紛らわしいため、試行回数と status だけ出す。
     if error.is_empty() || error == "unknown" {
         writeln!(
             out,
-            "\x1b[33m  \u{26a0} API retry {}/{}{}\x1b[0m",
-            attempt, max_retries, status
+            "\x1b[33m  \u{26a0} API retry {}/{}{}{}\x1b[0m",
+            attempt, max_retries, status, wait
         )?;
     } else {
         writeln!(
             out,
-            "\x1b[33m  \u{26a0} API retry {}/{}: {}{}\x1b[0m",
+            "\x1b[33m  \u{26a0} API retry {}/{}: {}{}{}\x1b[0m",
             attempt,
             max_retries,
             // エラー文は API の応答に由来する。1 行に畳み、制御文字を除いてから埋め込む。
             truncate_inline(error, 160),
-            status
+            status,
+            wait
         )?;
     }
     Ok(())
+}
+
+/// API リトライが何をどれだけ待っているかを ` — ...` の形で返す。書くことが無ければ空文字列。
+fn api_retry_wait_suffix(v: &serde_json::Value) -> String {
+    let mut notes = Vec::new();
+    if let Some(waited_ms) = v["no_response"]["waited_ms"].as_u64() {
+        notes.push(format!(
+            "no response for {}",
+            format_elapsed(waited_ms / 1000)
+        ));
+    }
+    if let Some(limit) = v["usage_limit"].as_object() {
+        let name = limit
+            .get("rate_limit_type")
+            .and_then(|name| name.as_str())
+            .map(|name| truncate_inline(name, 40))
+            .filter(|name| !name.is_empty())
+            .map(|name| format!("the {name} limit"))
+            .unwrap_or_else(|| "the usage limit".to_string());
+        let resets = format_reset_suffix(limit.get("resets_at").and_then(|at| at.as_i64()));
+        let resets = match resets.trim_start() {
+            "" => String::new(),
+            resets => format!(" ({resets})"),
+        };
+        notes.push(format!("waiting for {name}{resets}"));
+    }
+    if let Some(delay_secs) = v["retry_delay_ms"]
+        .as_u64()
+        .map(|ms| ms / 1000)
+        .filter(|secs| *secs >= RETRY_DELAY_SHOWN_FROM_SECS)
+    {
+        notes.push(format!("next attempt in {}", format_elapsed(delay_secs)));
+    }
+    if notes.is_empty() {
+        String::new()
+    } else {
+        format!(" \u{2014} {}", notes.join(", "))
+    }
 }
 
 /// 所要時間は usage の値を優先し、通知本体だけに記録された場合も拾う。
@@ -618,6 +768,15 @@ fn task_notification_usage_attrs(notification: &serde_json::Value) -> Vec<String
     }
     if let Some(tokens) = usage["total_tokens"].as_u64() {
         attrs.push(format!("{} tokens", format_number(tokens)));
+    }
+    // 再開したプロセスが、前のプロセスで終わりを記録できなかったタスクを閉じた印
+    // （`unfinished_at_resume` / `worker_restart`）。書かないと、この実行の中でタスクを
+    // 止めたか失敗したように見える。
+    if let Some(reason) = notification["reason"]
+        .as_str()
+        .filter(|reason| !reason.is_empty())
+    {
+        attrs.push(truncate_inline(reason, 40));
     }
     attrs
 }
@@ -650,6 +809,15 @@ fn handle_hook_output(v: &serde_json::Value, out: &mut impl Write) -> Result<()>
 
     let hook = first_non_empty_string(v, &["hook_name", "hook_event"]);
     let hook = if hook.is_empty() { "hook" } else { hook };
+    if !has_failure && let Some(message) = hook_system_message(detail) {
+        writeln!(
+            out,
+            "\x1b[2m  \u{2139} Hook {}: {}\x1b[0m",
+            truncate_inline(hook, 80),
+            truncate_inline(&message, 160)
+        )?;
+        return Ok(());
+    }
     let mut attrs = Vec::new();
     if !outcome.is_empty() {
         attrs.push(format!("outcome:{outcome}"));
@@ -674,6 +842,23 @@ fn handle_hook_output(v: &serde_json::Value, out: &mut impl Write) -> Result<()>
         color, hook, attr_text, message
     )?;
     Ok(())
+}
+
+/// 成功したフックの出力が利用者への案内（`systemMessage`）なら、その本文を返す。
+///
+/// 実データでは SessionStart フックが `{"systemMessage": "..."}` を返していて、生の JSON が
+/// 警告の色で、先頭 100 文字だけ出ていた。案内は利用者が読むための文なので、本文を
+/// 取り出して出す。実行を止める指示（`continue:false` / `decision:"block"`）を伴うものは、
+/// 案内ではなく止めた事実が要点なので、従来どおり警告として出力を見せる。
+fn hook_system_message(output: &str) -> Option<String> {
+    let value = serde_json::from_str::<serde_json::Value>(output.trim()).ok()?;
+    if value["continue"].as_bool() == Some(false) || value["decision"].as_str() == Some("block") {
+        return None;
+    }
+    value["systemMessage"]
+        .as_str()
+        .filter(|message| !message.trim().is_empty())
+        .map(str::to_string)
 }
 
 /// フックの出力が中身の無い JSON（`{}` / `[]`）だけか。

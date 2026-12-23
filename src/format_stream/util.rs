@@ -190,23 +190,29 @@ pub(crate) fn normalize_model_name(model: &str) -> &str {
     }
 }
 
+/// tool_result の `content` から本文を取り出す。文字列と、`text` を持つブロックの配列
+/// （改行でつなぐ）の両形式に対応する。
+pub(crate) fn tool_result_text(content: &serde_json::Value) -> Cow<'_, str> {
+    match content {
+        serde_json::Value::String(text) => Cow::Borrowed(text),
+        serde_json::Value::Array(blocks) => Cow::Owned(
+            blocks
+                .iter()
+                .filter_map(|block| block["text"].as_str())
+                .collect::<Vec<_>>()
+                .join("\n"),
+        ),
+        _ => Cow::Borrowed(""),
+    }
+}
+
 /// tool_result の `content` からサマリー（1 行・短縮済み）を抽出する。
 ///
 /// 失敗時に診断が分かりやすくなるよう、`is_error: true` の tool_result から
 /// 先頭の有意な 1 行を取り出して併記する用途で使う。文字列・配列いずれの
 /// `content` 形式にも対応する。
 pub(crate) fn extract_tool_result_summary(content: &serde_json::Value) -> String {
-    let raw = match content {
-        serde_json::Value::String(s) => s.clone(),
-        serde_json::Value::Array(arr) => {
-            // 配列形式の場合は `text` フィールドを連結する
-            arr.iter()
-                .filter_map(|item| item["text"].as_str())
-                .collect::<Vec<_>>()
-                .join("\n")
-        }
-        _ => String::new(),
-    };
+    let raw = tool_result_text(content);
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return String::new();
