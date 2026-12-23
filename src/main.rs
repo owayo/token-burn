@@ -737,23 +737,8 @@ async fn list(opts: ListOptions) -> Result<()> {
     );
     println!();
 
-    let targets = if force_paths.is_empty() {
-        scanner::resolve_targets(&config, agent).await?
-    } else {
-        resolve_force_paths(&config, agent, &force_paths)?
-    };
-
-    let (targets, public_filtered) = if public_only {
-        let before = targets.len();
-        let filtered: Vec<_> = targets
-            .into_iter()
-            .filter(|t| t.visibility == scanner::Visibility::Public)
-            .collect();
-        let removed = before - filtered.len();
-        (filtered, removed)
-    } else {
-        (targets, 0usize)
-    };
+    let (targets, public_filtered) =
+        resolve_candidates(&config, agent, &force_paths, public_only).await?;
 
     let state_file = state::state_path(&config_path);
     let run_state = state::State::load(&state_file)?;
@@ -860,24 +845,8 @@ async fn run(opts: RunOptions) -> Result<()> {
     );
     println!();
 
-    let targets = if force_paths.is_empty() {
-        scanner::resolve_targets(&config, agent).await?
-    } else {
-        resolve_force_paths(&config, agent, &force_paths)?
-    };
-
-    // 公開リポジトリのみにフィルタリング
-    let (targets, public_filtered) = if public_only {
-        let before = targets.len();
-        let filtered: Vec<_> = targets
-            .into_iter()
-            .filter(|t| t.visibility == scanner::Visibility::Public)
-            .collect();
-        let removed = before - filtered.len();
-        (filtered, removed)
-    } else {
-        (targets, 0usize)
-    };
+    let (targets, public_filtered) =
+        resolve_candidates(&config, agent, &force_paths, public_only).await?;
 
     if public_only && targets.is_empty() {
         println!(
@@ -1130,6 +1099,33 @@ fn resolve_report_dir(settings: &config::Settings) -> PathBuf {
         .join("token-burn")
 }
 
+/// 実行候補を決める。`public_only` なら公開リポジトリと判定できたものだけに絞り、外した数を
+/// 添えて返す。
+async fn resolve_candidates(
+    config: &config::Config,
+    agent: &config::RuntimeAgent,
+    force_paths: &[PathBuf],
+    public_only: bool,
+) -> Result<(Vec<scanner::ResolvedTarget>, usize)> {
+    let mut targets = if force_paths.is_empty() {
+        scanner::resolve_targets(config, agent).await?
+    } else {
+        resolve_force_paths(config, agent, force_paths)?
+    };
+    if !public_only {
+        return Ok((targets, 0));
+    }
+    // スキャンを通らないパスは可視性が分からないまま渡ってくる。調べずに絞ると、公開
+    // リポジトリを渡しても必ず 0 件になる。
+    if !force_paths.is_empty() {
+        scanner::resolve_visibility(config, &mut targets).await;
+    }
+    let before = targets.len();
+    targets.retain(|t| t.visibility == scanner::Visibility::Public);
+    let removed = before - targets.len();
+    Ok((targets, removed))
+}
+
 fn resolve_force_paths(
     config: &config::Config,
     agent: &config::RuntimeAgent,
@@ -1150,7 +1146,8 @@ fn resolve_force_paths(
             anyhow::bail!("Not a directory: {}", resolved.display());
         }
         // 等価なパスが複数指定されても同一ターゲットは 1 回だけ処理する。
-        if !seen.insert(resolved.clone()) {
+        let key = platform::path_key(&resolved);
+        if !seen.insert(key.clone()) {
             continue;
         }
         let display_name = resolved
@@ -1158,19 +1155,17 @@ fn resolve_force_paths(
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_else(|| dir_str.to_string());
 
-        // [[targets]] に定義された専用プロンプトがあればそちらを優先する
+        // [[targets]] に定義された専用プロンプトがあればそちらを優先する。同じディレクトリが
+        // 複数あれば、スキャン経由（`resolve_targets`）と同じく最後の項目を採る。
         let prompt = config
             .targets
             .iter()
-            .filter_map(|t| {
-                let t_resolved = config::resolve_directory(&t.directory).ok()?;
-                if t_resolved == resolved {
-                    t.prompt.as_deref()
-                } else {
-                    None
-                }
+            .rev()
+            .find(|t| {
+                config::resolve_directory(&t.directory)
+                    .is_ok_and(|directory| platform::path_key(&directory) == key)
             })
-            .next()
+            .and_then(|t| t.prompt.as_deref())
             .map(|p| config.resolve_prompt(p))
             .transpose()?
             .unwrap_or_else(|| default_prompt.clone());
@@ -2894,6 +2889,36 @@ mod tests {
         assert_eq!(resolved[0].display_name, "repo");
 
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    /// リンク経由の綴りでも同じディレクトリと分かり、[[targets]] の専用プロンプトも見つかる。
+    /// 同じディレクトリの項目が複数あれば、スキャン経由と同じく最後の項目を採る。
+    #[cfg(unix)]
+    #[test]
+    fn resolve_force_paths_compares_real_directories() {
+        let repo = crate::test_support::LinkedRepo::new();
+        let mut conf = dedup_test_config(&[("a", None)], None);
+        let target = |directory: &PathBuf, prompt: Option<&str>| config::Target {
+            directory: directory.to_string_lossy().into_owned(),
+            prompt: prompt.map(str::to_string),
+            defer: false,
+        };
+        conf.targets = vec![
+            target(&repo.real, Some("first")),
+            target(&repo.link, Some("last")),
+        ];
+        let runtime = conf.expand_runtime_agents().unwrap();
+        let paths = [repo.real.clone(), repo.link.clone()];
+
+        let resolved = resolve_force_paths(&conf, &runtime[0], &paths).unwrap();
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(resolved[0].directory, repo.real, "渡された綴りのまま使う");
+        assert_eq!(resolved[0].prompt, "last");
+
+        // 最後の項目に専用プロンプトが無ければ、共通のプロンプトを使う。
+        conf.targets.push(target(&repo.real, None));
+        let resolved = resolve_force_paths(&conf, &runtime[0], &paths).unwrap();
+        assert_eq!(resolved[0].prompt, "review");
     }
 
     #[test]

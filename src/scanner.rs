@@ -3,10 +3,12 @@ use chrono::{DateTime, Utc};
 use colored::Colorize;
 use serde::Deserialize;
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use crate::config::{Config, Scan};
+use crate::platform::path_key;
 
 #[derive(Debug, Clone)]
 pub struct ResolvedTarget {
@@ -48,6 +50,8 @@ pub async fn resolve_targets(
     let effective_default = agent.prompt.as_deref().unwrap_or(&config.prompts.default);
     let default_prompt = config.resolve_prompt(effective_default)?;
     let mut targets: Vec<ResolvedTarget> = Vec::new();
+    // 同じディレクトリが複数の scan や [[targets]] に、別の綴りで現れても 1 件にまとめる。
+    let mut positions: HashMap<String, usize> = HashMap::new();
 
     for scan in &config.scan {
         let mut scanned = scan_directories(scan).await?;
@@ -55,17 +59,19 @@ pub async fn resolve_targets(
             if target.prompt.is_empty() {
                 target.prompt.clone_from(&default_prompt);
             }
-            if let Some(existing) = targets.iter_mut().find(|t| t.directory == target.directory) {
-                // 同一ディレクトリが複数の scan から見つかった場合は重複追加しない。
-                // 可視性だけは Unknown より具体的な値を優先して更新する。
-                if existing.visibility == Visibility::Unknown
-                    && target.visibility != Visibility::Unknown
-                {
-                    existing.visibility = target.visibility;
+            match positions.entry(path_key(&target.directory)) {
+                Entry::Occupied(position) => {
+                    // 可視性だけは Unknown より具体的な値を優先して更新する。
+                    let existing = &mut targets[*position.get()];
+                    if existing.visibility == Visibility::Unknown {
+                        existing.visibility = target.visibility;
+                    }
                 }
-                continue;
+                Entry::Vacant(position) => {
+                    position.insert(targets.len());
+                    targets.push(target);
+                }
             }
-            targets.push(target);
         }
     }
 
@@ -95,23 +101,28 @@ pub async fn resolve_targets(
         let prompt_value = target.prompt.as_deref().unwrap_or(effective_default);
         let prompt = config.resolve_prompt(prompt_value)?;
 
+        let key = path_key(&path);
         let new_target = ResolvedTarget {
-            directory: path.clone(),
+            directory: path,
             display_name,
             prompt,
             visibility: Visibility::Unknown,
             defer: target.defer,
         };
 
-        if let Some(pos) = targets.iter().position(|t| t.directory == path) {
-            // スキャンで得た可視性を維持したまま上書きする
-            let existing_visibility = targets[pos].visibility.clone();
-            targets[pos] = ResolvedTarget {
-                visibility: existing_visibility,
-                ..new_target
-            };
-        } else {
-            targets.push(new_target);
+        match positions.entry(key) {
+            Entry::Occupied(position) => {
+                // スキャンで得た可視性を維持したまま上書きする
+                let existing = &mut targets[*position.get()];
+                *existing = ResolvedTarget {
+                    visibility: existing.visibility.clone(),
+                    ..new_target
+                };
+            }
+            Entry::Vacant(position) => {
+                position.insert(targets.len());
+                targets.push(new_target);
+            }
         }
     }
 
@@ -127,18 +138,55 @@ pub async fn resolve_targets(
     Ok(targets)
 }
 
-async fn scan_directories(scan: &Scan) -> Result<Vec<ResolvedTarget>> {
-    let visibility_map = if let Some(username) = &scan.username {
-        fetch_visibility_map(username).await.unwrap_or_else(|e| {
-            eprintln!(
-                "{}: Failed to fetch repo visibility: {}",
-                "Warning".yellow(),
-                e
-            );
-            HashMap::new()
-        })
-    } else {
+/// コマンドラインで渡されたパスの可視性を、`[[scan]]` の `username` ごとのリポジトリ一覧と
+/// `origin` から決める。どの `username` のリポジトリでもなければ `Unknown` のまま残す。
+pub async fn resolve_visibility(config: &Config, targets: &mut [ResolvedTarget]) {
+    let mut usernames: Vec<&str> = Vec::new();
+    for username in config.scan.iter().filter_map(|s| s.username.as_deref()) {
+        if !usernames.iter().any(|u| u.eq_ignore_ascii_case(username)) {
+            usernames.push(username);
+        }
+    }
+    for username in usernames {
+        let visibility_map = visibility_map_or_warn(username).await;
+        for target in targets.iter_mut() {
+            if let Some(visibility) = owned_visibility(&target.directory, username, &visibility_map)
+            {
+                target.visibility = visibility;
+            }
+        }
+    }
+}
+
+/// `username` のリポジトリなら、その可視性。
+fn owned_visibility(
+    path: &Path,
+    username: &str,
+    visibility_map: &HashMap<String, Visibility>,
+) -> Option<Visibility> {
+    let remote_url = read_origin_url(path).ok()??;
+    if !remote_belongs_to_username(&remote_url, username) {
+        return None;
+    }
+    let repo = extract_remote_repo(&remote_url)?.to_ascii_lowercase();
+    visibility_map.get(&repo).cloned()
+}
+
+async fn visibility_map_or_warn(username: &str) -> HashMap<String, Visibility> {
+    fetch_visibility_map(username).await.unwrap_or_else(|e| {
+        eprintln!(
+            "{}: Failed to fetch repo visibility: {}",
+            "Warning".yellow(),
+            e
+        );
         HashMap::new()
+    })
+}
+
+async fn scan_directories(scan: &Scan) -> Result<Vec<ResolvedTarget>> {
+    let visibility_map = match &scan.username {
+        Some(username) => visibility_map_or_warn(username).await,
+        None => HashMap::new(),
     };
 
     let mut results = Vec::new();
@@ -220,6 +268,16 @@ fn find_repos(
         }
 
         if path.join(".git").exists() {
+            // 処理済みの記録と runner への引き継ぎは JSON なので、UTF-8 で書けないパスは
+            // 扱えない。1 件でも混ざると引き継ぎに失敗し、ほかのリポジトリも処理できない。
+            if path.to_str().is_none() {
+                eprintln!(
+                    "{}: {} is not valid UTF-8, skipping",
+                    "Warning".yellow(),
+                    path.display()
+                );
+                continue;
+            }
             if let Some(target) = check_repo(&path, &dir_name, scan, visibility_map) {
                 results.push(target);
             }
@@ -233,11 +291,11 @@ fn find_repos(
 
 /// `git -C <dir> <args...>` を実行して出力を返す。パスは `OsStr` のまま渡す。
 ///
-/// 起動自体に失敗した場合（`git` が PATH に無い等）は、1 プロセスにつき 1 回だけ警告を
-/// 出す。ここを黙って `None` にすると、`[[scan]]` に `username` がある構成では全リポジトリ
-/// が対象から外れて「No targets found」だけが表示され、`repo_last_modified_map` も空になって
-/// 「最終更新の古い順」が黙って入力順に劣化する。launchd/cron のような PATH の細い環境から
-/// 起動したときに原因の手掛かりがゼロになるのを防ぐ。
+/// 起動自体に失敗した場合（`git` が PATH に無い、記述子が足りない等）は、1 プロセスにつき
+/// 1 回だけ警告を出す。ここを黙って `None` にすると、`[[scan]]` に `username` がある構成では
+/// 全リポジトリが対象から外れて「No targets found」だけが表示され、`repo_last_modified_map` も
+/// 空になって「最終更新の古い順」が黙って入力順に劣化する。launchd/cron のような PATH の細い
+/// 環境から起動したときに原因の手掛かりがゼロになるのを防ぐ。
 fn run_git_capture(dir: &Path, args: &[&str]) -> Option<std::process::Output> {
     match std::process::Command::new("git")
         .arg("-C")
@@ -247,24 +305,27 @@ fn run_git_capture(dir: &Path, args: &[&str]) -> Option<std::process::Output> {
     {
         Ok(output) => Some(output),
         Err(e) => {
-            if e.kind() == std::io::ErrorKind::NotFound {
-                warn_git_missing_once();
-            }
+            warn_git_unavailable_once(&e);
             None
         }
     }
 }
 
-/// `git` が見つからない旨の警告を 1 プロセスにつき 1 回だけ出す。
+/// `git` を起動できない旨の警告を 1 プロセスにつき 1 回だけ出す。
 /// リポジトリごとに出すと数百行のノイズになるため抑制する。
-fn warn_git_missing_once() {
+fn warn_git_unavailable_once(error: &std::io::Error) {
     use std::sync::Once;
     static WARNED: Once = Once::new();
     WARNED.call_once(|| {
-        eprintln!(
-            "{}: git が PATH に見つかりません。可視性の判定と最終更新日時の取得をスキップします",
-            "Warning".yellow()
-        );
+        let message = if error.kind() == std::io::ErrorKind::NotFound {
+            "git が PATH に見つかりません。可視性の判定と最終更新日時の取得をスキップします"
+                .to_string()
+        } else {
+            format!(
+                "git を起動できず、可視性か最終更新日時を取得できないリポジトリがあります: {error}"
+            )
+        };
+        eprintln!("{}: {message}", "Warning".yellow());
     });
 }
 
@@ -495,6 +556,13 @@ pub fn repo_last_modified(dir: &Path) -> Option<DateTime<Utc>> {
     newest.map(DateTime::<Utc>::from)
 }
 
+/// 同時に起動する `git` の数。
+///
+/// 子プロセス 1 つにつき、出力を受けるパイプなどで数個の記述子を使う。全リポジトリ分を一度に
+/// 起動していた頃は、macOS の既定の上限（`ulimit -n` が 256）だと 200 件のうち 60 件ほどしか
+/// 起動できず、残りは最終更新日時が分からないリポジトリとして末尾へ回っていた。
+const GIT_CONCURRENCY: usize = 16;
+
 /// 各ターゲットの最終ファイル変更日時をまとめて取得する。
 ///
 /// 1 リポジトリあたり `git ls-files` の子プロセス起動が必要で、ターゲットが数十件に
@@ -503,22 +571,39 @@ pub fn repo_last_modified(dir: &Path) -> Option<DateTime<Utc>> {
 pub async fn repo_last_modified_map(
     dirs: &[std::path::PathBuf],
 ) -> HashMap<PathBuf, DateTime<Utc>> {
-    let mut set = tokio::task::JoinSet::new();
-    for dir in dirs {
-        let dir = dir.clone();
-        set.spawn_blocking(move || {
-            let modified = repo_last_modified(&dir);
-            (dir, modified)
-        });
-    }
+    map_blocking(dirs.to_vec(), GIT_CONCURRENCY, |dir| {
+        let modified = repo_last_modified(&dir)?;
+        Some((dir, modified))
+    })
+    .await
+    .into_iter()
+    .flatten()
+    .collect()
+}
 
-    let mut map = HashMap::new();
-    while let Some(joined) = set.join_next().await {
-        if let Ok((dir, Some(modified))) = joined {
-            map.insert(dir, modified);
+/// `items` のそれぞれに `work` を、同時に `limit` 件までの blocking タスクで適用する。
+/// 結果は終わった順に並ぶ。
+async fn map_blocking<T: Send + 'static, R: Send + 'static>(
+    items: Vec<T>,
+    limit: usize,
+    work: impl Fn(T) -> R + Clone + Send + 'static,
+) -> Vec<R> {
+    let mut items = items.into_iter();
+    let mut running = tokio::task::JoinSet::new();
+    let mut results = Vec::new();
+    loop {
+        while running.len() < limit
+            && let Some(item) = items.next()
+        {
+            let work = work.clone();
+            running.spawn_blocking(move || work(item));
+        }
+        match running.join_next().await {
+            Some(Ok(result)) => results.push(result),
+            Some(Err(_)) => {}
+            None => return results,
         }
     }
-    map
 }
 
 #[cfg(test)]
@@ -1118,6 +1203,85 @@ mod tests {
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
 
+    /// 同じリポジトリが、実体のパスとリンク経由のパスの両方から見つかっても 1 件にまとめる。
+    /// 別の対象にすると、2 つのワーカーが同じリポジトリを同時に編集する。
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn resolve_targets_deduplicates_linked_directories() {
+        let repo = crate::test_support::LinkedRepo::new();
+        let quoted = |path: &Path| serde_json::to_string(&path.to_string_lossy()).unwrap();
+        let content = format!(
+            r#"
+[settings]
+parallelism = 1
+[prompts]
+default = "default prompt"
+[[agents]]
+name = "agent"
+command = ["echo"]
+reset_weekday = "monday"
+reset_time = "09:00"
+timezone = "UTC"
+[[scan]]
+base_dirs = [{real}]
+[[scan]]
+base_dirs = [{link}]
+[[targets]]
+directory = {target}
+prompt = "target prompt"
+"#,
+            real = quoted(repo.real.parent().unwrap()),
+            link = quoted(repo.link.parent().unwrap()),
+            target = quoted(&repo.link),
+        );
+        let config = Config::parse(&content, &repo.temporary.path().join("config.toml")).unwrap();
+        let runtime = config.expand_runtime_agents().unwrap();
+
+        let resolved = resolve_targets(&config, &runtime[0]).await.unwrap();
+        assert_eq!(resolved.len(), 1, "{resolved:?}");
+        assert_eq!(resolved[0].prompt, "target prompt");
+    }
+
+    /// 明示的なパスの可視性は、`username` のリポジトリのときだけ一覧から決める。
+    #[cfg(unix)]
+    #[test]
+    fn owned_visibility_needs_a_matching_owner_and_repository() {
+        let repo = crate::test_support::LinkedRepo::new();
+        let map = HashMap::from([("repo".to_string(), Visibility::Public)]);
+        assert_eq!(
+            owned_visibility(&repo.real, "Some-User", &map),
+            Some(Visibility::Public)
+        );
+        assert_eq!(owned_visibility(&repo.real, "another-user", &map), None);
+        assert_eq!(
+            owned_visibility(&repo.real, "some-user", &HashMap::new()),
+            None
+        );
+        assert_eq!(
+            owned_visibility(repo.temporary.path(), "some-user", &map),
+            None
+        );
+    }
+
+    /// 全リポジトリ分の git を一度に起動すると、記述子の上限で起動に失敗する。
+    #[tokio::test(flavor = "current_thread")]
+    async fn blocking_work_stays_within_the_limit() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static RUNNING: AtomicUsize = AtomicUsize::new(0);
+        static PEAK: AtomicUsize = AtomicUsize::new(0);
+        let mut results = map_blocking((0..60).collect(), 4, |n: usize| {
+            PEAK.fetch_max(RUNNING.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            RUNNING.fetch_sub(1, Ordering::SeqCst);
+            n * 2
+        })
+        .await;
+        results.sort_unstable();
+        assert_eq!(results, (0..60).map(|n| n * 2).collect::<Vec<_>>());
+        assert!(PEAK.load(Ordering::SeqCst) <= 4);
+        assert!(map_blocking(Vec::<usize>::new(), 4, |n| n).await.is_empty());
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn resolve_targets_deduplicates_relative_target_and_scan_path() {
         let unique = SystemTime::now()
@@ -1536,7 +1700,9 @@ mod tests {
     fn init_test_repo(path: &Path) {
         std::fs::create_dir_all(path).expect("repo dir should be created");
         let status = std::process::Command::new("git")
-            .args(["-C", &path.to_string_lossy(), "init", "--quiet"])
+            .arg("-C")
+            .arg(path)
+            .args(["init", "--quiet"])
             .status()
             .expect("git init should run");
         assert!(status.success(), "git init should succeed");
@@ -1660,6 +1826,34 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    /// パスは文字列として state.json・プロンプト・ワーカーの引数に渡るので、UTF-8 でない名前の
+    /// リポジトリは指せない。1 つあっても、ほかのリポジトリの検出は続ける。
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn repositories_with_a_non_utf8_name_are_skipped() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let root = tempfile::TempDir::new().unwrap();
+        init_test_repo(&root.path().join("valid"));
+        init_test_repo(
+            &root
+                .path()
+                .join(std::ffi::OsStr::from_bytes(b"invalid-\xff")),
+        );
+        let scan = Scan {
+            base_dirs: vec![root.path().to_string_lossy().to_string()],
+            recursive: true,
+            username: None,
+            public_first: true,
+            exclude: vec![],
+        };
+
+        let resolved = scan_directories(&scan).await.unwrap();
+
+        let names: Vec<&str> = resolved.iter().map(|t| t.display_name.as_str()).collect();
+        assert_eq!(names, ["valid"]);
     }
 
     #[tokio::test]
