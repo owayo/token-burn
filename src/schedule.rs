@@ -71,6 +71,10 @@ impl UsageWindow {
 /// 日付を使う。`date_naive()` もローカル日付を返すが、`naive_utc().date()` は UTC 日付の
 /// ため、日付境界では曜日がずれる。DST 遷移は `resolve_local_datetime` で吸収する。
 pub fn calculate_fixed_reset(agent: &RuntimeAgent) -> Result<AgentSchedule> {
+    fixed_reset_at(agent, Utc::now())
+}
+
+fn fixed_reset_at(agent: &RuntimeAgent, now_utc: DateTime<Utc>) -> Result<AgentSchedule> {
     let tz_str = agent.timezone.as_deref().ok_or_else(|| {
         anyhow::anyhow!("Agent '{}' has no timezone for fixed schedule", agent.name)
     })?;
@@ -90,7 +94,6 @@ pub fn calculate_fixed_reset(agent: &RuntimeAgent) -> Result<AgentSchedule> {
         )
     })?;
 
-    let now_utc = Utc::now();
     let now = now_utc.with_timezone(&tz);
 
     let target_weekday = parse_weekday(wd_str)?;
@@ -99,22 +102,18 @@ pub fn calculate_fixed_reset(agent: &RuntimeAgent) -> Result<AgentSchedule> {
         .ok_or_else(|| anyhow::anyhow!("Invalid time: {}:{}", hour, minute))?;
 
     let days_until = days_until_weekday(now.weekday(), target_weekday);
-    let next_reset_date = now.naive_local().date() + chrono::Duration::days(days_until as i64);
-    let next_reset_naive = next_reset_date.and_time(target_time);
-    let next_reset_tz = resolve_local_datetime(&tz, next_reset_naive)?;
+    let week = chrono::Duration::days(7);
+    let mut reset_date = now.naive_local().date() + chrono::Duration::days(days_until as i64);
+    let mut next_reset_tz = resolve_local_datetime(&tz, reset_date.and_time(target_time))?;
+    if next_reset_tz <= now {
+        reset_date += week;
+        next_reset_tz = resolve_local_datetime(&tz, reset_date.and_time(target_time))?;
+    }
 
-    let next_reset_tz = if next_reset_tz <= now {
-        let next_date = next_reset_date + chrono::Duration::days(7);
-        resolve_local_datetime(&tz, next_date.and_time(target_time))?
-    } else {
-        next_reset_tz
-    };
-
-    // 前回リセット = 次回の 7 日前。
-    let prev_reset_tz = {
-        let prev_date = next_reset_tz.naive_local().date() - chrono::Duration::days(7);
-        resolve_local_datetime(&tz, prev_date.and_time(target_time))?
-    };
+    // 前回リセット = 次回の 7 日前。`next_reset_tz` の日付からは引かない。夏時間への切り替えで
+    // 存在しない時刻（23:30 など）は翌日の 0 時へずれるので、カットオフも 1 日遅くなり、
+    // 今週処理したリポジトリをもう一度処理してしまう。
+    let prev_reset_tz = resolve_local_datetime(&tz, (reset_date - week).and_time(target_time))?;
 
     let next_reset = next_reset_tz.fixed_offset();
     let state_cutoff = prev_reset_tz.fixed_offset();
@@ -245,6 +244,23 @@ mod tests {
         let resolved = resolve_local_datetime(&tz, naive).unwrap();
         assert_eq!(resolved.hour(), 12);
         assert_eq!(resolved.minute(), 0);
+    }
+
+    /// 次回のリセットが翌日へずれる週も、前回のリセットは 1 週前の同じ曜日のまま。
+    #[test]
+    fn state_cutoff_keeps_the_weekday_when_the_next_reset_falls_in_a_gap() {
+        // America/Nuuk は土曜の 23:00 に時計を 1 時間進めるので、2027-03-27（土）の 23:30 は無い。
+        let agent = make_runtime_agent("test", "saturday", "23:30", "America/Nuuk");
+        let at = |now: &str| fixed_reset_at(&agent, now.parse().unwrap()).unwrap();
+
+        let sched = at("2027-03-21T12:00:00-02:00");
+        assert_eq!(sched.next_reset.to_rfc3339(), "2027-03-28T00:00:00-01:00");
+        assert_eq!(sched.state_cutoff.to_rfc3339(), "2027-03-20T23:30:00-02:00");
+
+        // 切り替えの直後は、ずれた時刻が前回のリセットになる。
+        let sched = at("2027-03-28T00:30:00-01:00");
+        assert_eq!(sched.next_reset.to_rfc3339(), "2027-04-03T23:30:00-01:00");
+        assert_eq!(sched.state_cutoff.to_rfc3339(), "2027-03-28T00:00:00-01:00");
     }
 
     #[test]
