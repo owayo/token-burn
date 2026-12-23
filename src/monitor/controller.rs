@@ -90,6 +90,9 @@ pub enum Notice {
         /// [`Pause::reason`]。
         reason: String,
         resume_at: i64,
+        /// 再開時刻がデッドライン以降か。枠が早くリセットされない限り、再開せずに
+        /// デッドラインで止まる。
+        past_deadline: bool,
     },
     /// 実データで枠の回復を確かめ、一時停止を見積もりより早く解除した。
     ResumedEarly {
@@ -230,6 +233,7 @@ impl Controller {
                         window: pause.window.clone(),
                         reason: pause.reason.clone(),
                         resume_at: pause.resume_at,
+                        past_deadline: pause.resume_at >= self.deadline_epoch,
                     }),
                     (None, Some(lift)) => Some(Notice::ResumedEarly {
                         window: lift.window.clone(),
@@ -315,9 +319,12 @@ impl Controller {
     pub fn phase(&self) -> Phase {
         match (&self.paused, self.stopped) {
             (_, true) => Phase::Stopping,
-            // 待機中は残りデッドラインより「あと何分で再開するか」の方が知りたい情報。
-            (Some(pause), false) => Phase::Resuming((pause.resume_at - self.now).max(0)),
-            (None, false) => Phase::Countdown((self.deadline_epoch - self.now).max(0)),
+            // 待機中は残りデッドラインより「あと何分で再開するか」の方が知りたい情報。再開時刻が
+            // デッドライン以降なら、その時刻に再開することは無いので、デッドラインまでを出す。
+            (Some(pause), false) if pause.resume_at < self.deadline_epoch => {
+                Phase::Resuming((pause.resume_at - self.now).max(0))
+            }
+            (_, false) => Phase::Countdown((self.deadline_epoch - self.now).max(0)),
         }
     }
 
@@ -600,12 +607,42 @@ mod tests {
             Some(&Notice::Paused {
                 window: "five_hour".into(),
                 reason: String::new(),
-                resume_at: START + 90
+                resume_at: START + 90,
+                past_deadline: false,
             })
         );
         assert_eq!(c.phase(), Phase::Resuming(90));
         // 1 回目の中断は「待つ」側（停止していないため）。
         assert!(matches!(c.interrupt(), Action::WriteStop(_)));
+    }
+
+    #[test]
+    fn a_pause_past_the_deadline_counts_down_to_the_deadline() {
+        // 枠のリセットがデッドライン以降なら、その時刻に再開することは無い（デッドラインで
+        // 止まる）。来ない再開までの残り時間を出さない。
+        for (resume_at, past) in [
+            (DEADLINE - 1, false),
+            (DEADLINE, true),
+            (DEADLINE + 600, true),
+        ] {
+            let mut c = controller();
+            c.observe(Observation {
+                now: START,
+                pause: Some(Pause::new(resume_at, "five_hour")),
+                ..Observation::default()
+            });
+            assert!(
+                matches!(c.notice(), Some(Notice::Paused { past_deadline, .. }) if *past_deadline == past),
+                "{resume_at}: {:?}",
+                c.notice()
+            );
+            let expected = if past {
+                Phase::Countdown(DEADLINE - START)
+            } else {
+                Phase::Resuming(resume_at - START)
+            };
+            assert_eq!(c.phase(), expected);
+        }
     }
 
     #[test]
@@ -623,7 +660,8 @@ mod tests {
             Some(&Notice::Paused {
                 window: "daily".into(),
                 reason: String::new(),
-                resume_at: START + 200
+                resume_at: START + 200,
+                past_deadline: false,
             })
         );
         assert_eq!(c.phase(), Phase::Resuming(200));
@@ -648,7 +686,8 @@ mod tests {
             Some(&Notice::Paused {
                 window: "five_hour".into(),
                 reason: "request rejected (five_hour); five_hour at 42%".into(),
-                resume_at: START + 100
+                resume_at: START + 100,
+                past_deadline: false,
             })
         );
     }
@@ -757,7 +796,8 @@ mod tests {
             Some(&Notice::Paused {
                 window: "five_hour".into(),
                 reason: String::new(),
-                resume_at: START + 3600
+                resume_at: START + 3600,
+                past_deadline: false,
             })
         );
         assert_eq!(c.phase(), Phase::Resuming(3600 - 30));

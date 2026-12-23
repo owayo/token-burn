@@ -71,7 +71,7 @@ pub struct View<'a> {
     pub alerts: &'a [String],
     /// 一時停止中の回復の確認（手動リセット等による早期解除）の様子。
     pub recovery: &'a recovery::Status,
-    /// 履歴の時刻の基準（単調時計）。
+    /// 履歴の時刻の基準（[`super::clock::now`]）。
     pub now: Instant,
 }
 
@@ -158,7 +158,7 @@ fn error_lines(errors: &[String], budget: usize) -> Vec<Line<'static>> {
     }
     let summary = |text: String| Line::styled(text, Style::new().fg(CRITICAL));
     // 本文との間の空行は、エラーを削らずに置けるときだけ置く。
-    let (mut lines, budget) = if budget > errors.len().min(2) {
+    let (mut lines, budget) = if budget > errors.len() {
         (vec![Line::default()], budget - 1)
     } else {
         (Vec::new(), budget)
@@ -837,8 +837,8 @@ fn notice_texts(view: &View) -> Vec<(String, Style)> {
     };
     let mut line = notice_line(notice, controller.now());
     let mut detail = None;
-    if matches!(notice, Notice::Paused { .. }) {
-        let (suffix, note) = recovery_notes(controller, view.recovery);
+    if let Notice::Paused { past_deadline, .. } = notice {
+        let (suffix, note) = recovery_notes(controller, view.recovery, *past_deadline);
         line.push_str(suffix);
         detail = note;
     }
@@ -850,6 +850,8 @@ fn notice_texts(view: &View) -> Vec<(String, Style)> {
 
 /// 一時停止中に、回復を確かめていることを伝える補足（通知の末尾に足す）。
 const EARLY_RESUME: &str = ", or earlier if the window is reset";
+/// 同じ補足の、枠のリセットがデッドライン以降の場合。
+const RESUME_ONLY_IF_RESET: &str = "; resuming only if the window is reset before then";
 
 /// 一時停止中の回復の確認の様子。通知の末尾に足す補足と、その下に添える行を返す。
 ///
@@ -859,6 +861,7 @@ const EARLY_RESUME: &str = ", or earlier if the window is reset";
 fn recovery_notes(
     controller: &Controller,
     recovery: &recovery::Status,
+    past_deadline: bool,
 ) -> (&'static str, Option<String>) {
     let Some(pause) = controller.pause().filter(|_| recovery.active) else {
         return ("", None);
@@ -878,7 +881,12 @@ fn recovery_notes(
                 check.detail
             )
         });
-    (EARLY_RESUME, last)
+    let suffix = if past_deadline {
+        RESUME_ONLY_IF_RESET
+    } else {
+        EARLY_RESUME
+    };
+    (suffix, last)
 }
 
 /// 空白の位置で `width` に収まるように折り返す。続きの行は 3 桁下げる（先頭の絵文字の後ろに
@@ -918,12 +926,18 @@ pub fn notice_line(notice: &Notice, now: i64) -> String {
             window,
             reason,
             resume_at,
+            past_deadline,
         } => {
             let at = format_clock(*resume_at, now);
-            if reason.is_empty() {
-                format!(" 💤 Paused: {window} window — resuming at {at}")
+            let cause = if reason.is_empty() {
+                format!("{window} window")
             } else {
-                format!(" 💤 Paused: {reason} — resuming at {at}")
+                reason.clone()
+            };
+            if *past_deadline {
+                format!(" 💤 Paused: {cause} — the window resets at {at}, after the deadline")
+            } else {
+                format!(" 💤 Paused: {cause} — resuming at {at}")
             }
         }
         Notice::ResumedEarly {
@@ -1405,6 +1419,22 @@ mod tests {
     }
 
     #[test]
+    fn the_gap_before_the_errors_never_hides_an_error() {
+        let errors: Vec<String> = (1..=3).map(|n| format!("task {n} failed")).collect();
+        let shown = |budget| texts(&error_lines(&errors, budget));
+        let listed = [
+            " ❌ task 1 failed",
+            " ❌ task 2 failed",
+            " ❌ task 3 failed",
+        ];
+        assert_eq!(shown(4), [&[""], &listed[..]].concat());
+        assert_eq!(shown(3), listed);
+        assert_eq!(shown(2), [listed[0], " ❌ +2 more errors"]);
+        assert_eq!(shown(1), [" ❌ 3 errors"]);
+        assert!(shown(0).is_empty());
+    }
+
+    #[test]
     fn short_panes_keep_alerts_notices_and_progress_before_the_body() {
         // stop file を書けなかった警告と Ctrl-C の案内は、本文より先に行を割り当てる。
         let now = Instant::now();
@@ -1579,6 +1609,27 @@ mod tests {
                 paused,
                 "    early resume unavailable: the pause has no recorded usage".to_string(),
             ]
+        );
+    }
+
+    #[test]
+    fn a_pause_past_the_deadline_does_not_promise_a_resume_time() {
+        let deadline = manifest().deadline_epoch;
+        let pause = Pause::new(deadline + 600, "five_hour");
+        let paused = format!(
+            " 💤 Paused: five_hour window — the window resets at {}, after the deadline",
+            format_clock(deadline + 600, NOW)
+        );
+        assert_eq!(
+            paused_notices(pause.clone(), &recovery::Status::default()),
+            [paused.as_str()]
+        );
+        // 回復を確かめている構成では、早くリセットされたときだけ再開すると伝える。
+        assert_eq!(
+            paused_notices(pause, &recovery::Status::new(true)),
+            [format!(
+                "{paused}; resuming only if the window is reset before then"
+            )]
         );
     }
 

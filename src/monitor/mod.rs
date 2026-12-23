@@ -13,6 +13,7 @@
 //! - [`ui`] は描画（描画に失敗しても判定と終了処理は続ける）
 
 pub(crate) mod ansi;
+mod clock;
 mod controller;
 mod disk;
 mod history;
@@ -29,7 +30,7 @@ mod ui;
 mod usage;
 
 use std::path::Path;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use ratatui::text::Line;
@@ -120,13 +121,13 @@ pub async fn run(
         let mut actions = Vec::new();
         tokio::select! {
             _ = tick.tick() => {
-                load.record(sampler.sample(Instant::now()));
+                load.record(sampler.sample(clock::now()));
                 actions.extend(observe(&mut controller, manifest, &pause_file));
             }
             Some(event) = events.recv() => match event {
                 Event::Usage(lines) => usage = lines,
                 Event::Inference(settings) => manifest.inference.settings = settings,
-                Event::Disk(update) => disk.apply(update, Instant::now()),
+                Event::Disk(update) => disk.apply(update, clock::now()),
                 Event::StopWritten(Err(error)) => {
                     // 書けないとワーカーは次のタスクへ進んでしまう。黙らず画面に出す。
                     alerts.push(format!(
@@ -175,7 +176,7 @@ pub async fn run(
             disk: &disk,
             alerts: &alerts,
             recovery: &recovery_status,
-            now: Instant::now(),
+            now: clock::now(),
         };
         let (rows, cols) =
             crate::runtime::read_json::<(u16, u16)>(&directory.join("monitor-size.json"))
@@ -189,7 +190,10 @@ pub async fn run(
             &directory.join("monitor-view.json"),
             &crate::runtime::ansi_lines(&lines),
         ) {
-            eprintln!("Cannot publish monitor view: {error:#}");
+            // `eprintln!` は書けないと panic する。ディスクが一杯で画面を保存できないときは
+            // stderr（同じディスクの runner.log）にも書けず、実行ごと落ちていた。
+            use std::io::Write;
+            let _ = writeln!(std::io::stderr(), "Cannot publish monitor view: {error:#}");
         }
         if actions.contains(&Action::ForceKill) {
             return Ok(true);

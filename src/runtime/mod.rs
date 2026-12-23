@@ -213,8 +213,10 @@ pub fn ansi_lines(lines: &[ratatui::text::Line<'_>]) -> Vec<String> {
         .map(|line| {
             let mut output = String::new();
             for span in &line.spans {
+                // 行に付けた装飾（警告の赤など）に、span の装飾を重ねる。
+                let style = line.style.patch(span.style);
                 output.push_str("\x1b[0m");
-                for (color, background) in [(span.style.fg, false), (span.style.bg, true)] {
+                for (color, background) in [(style.fg, false), (style.bg, true)] {
                     let code = if background { 48 } else { 38 };
                     if let Some(color) = color {
                         match color {
@@ -235,7 +237,7 @@ pub fn ansi_lines(lines: &[ratatui::text::Line<'_>]) -> Vec<String> {
                     (Modifier::UNDERLINED, 4),
                     (Modifier::REVERSED, 7),
                 ] {
-                    if span.style.add_modifier.contains(modifier) {
+                    if style.add_modifier.contains(modifier) {
                         output.push_str(&format!("\x1b[{code}m"));
                     }
                 }

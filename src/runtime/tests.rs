@@ -14,6 +14,31 @@ fn atomic_snapshots_round_trip() {
     assert!(read_json::<Snapshot>(&path).unwrap().ready);
 }
 
+/// 行に付けた装飾も出力する。span の装飾だけを見ていた頃は、警告の赤や見出しの太字が
+/// 分割画面に出なかった。
+#[test]
+fn line_styles_reach_the_split_screen() {
+    use ratatui::style::{Color, Modifier, Style};
+    use ratatui::text::{Line, Span};
+    let warning = Style::new()
+        .fg(Color::Indexed(196))
+        .add_modifier(Modifier::BOLD);
+    let mut mixed = Line::styled("inherited", warning);
+    mixed.spans.push(Span::styled(
+        "own",
+        Style::new()
+            .fg(Color::Indexed(39))
+            .remove_modifier(Modifier::BOLD),
+    ));
+    assert_eq!(
+        ansi_lines(&[mixed, Line::from("plain")]),
+        [
+            "\x1b[0m\x1b[38;5;196m\x1b[1minherited\x1b[0m\x1b[38;5;39mown\x1b[0m",
+            "\x1b[0mplain\x1b[0m",
+        ]
+    );
+}
+
 #[test]
 fn large_input_is_chunked_without_changing_byte_order() {
     let directory = tempfile::tempdir().unwrap();
