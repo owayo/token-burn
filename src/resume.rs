@@ -23,6 +23,7 @@ use std::io::{self, BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
 use crate::classify::{ResultEvents, read_events};
+use crate::platform::{path_key, recorded_keys};
 use crate::rate_control::{self, FileLock};
 
 /// 再開に続けて失敗してよい回数。これに達したら記録を捨て、次回は新規セッションで始める。
@@ -147,10 +148,13 @@ impl ResumeStore {
         }
     }
 
+    /// `directory` の記録。以前の版が別の綴りで残した記録もあれば、新しく中断した方を返す。
     pub fn get(&self, agent_name: &str, directory: &Path) -> Option<&ResumeEntry> {
-        self.sessions
-            .get(agent_name)
-            .and_then(|entries| entries.get(&directory_key(directory)))
+        let entries = self.sessions.get(agent_name)?;
+        recorded_keys(directory)
+            .iter()
+            .filter_map(|key| entries.get(key))
+            .max_by_key(|entry| entry.interrupted_at)
     }
 
     /// 指定エージェントの記録を持つディレクトリの一覧（テスト・診断用）。
@@ -163,31 +167,35 @@ impl ResumeStore {
     }
 
     fn insert(&mut self, agent_name: &str, directory: &Path, entry: ResumeEntry) {
+        self.remove_if(agent_name, directory, |_| true);
         self.sessions
             .entry(agent_name.to_string())
             .or_default()
-            .insert(directory_key(directory), entry);
+            .insert(path_key(directory), entry);
     }
 
-    fn remove(&mut self, agent_name: &str, directory: &Path) -> Option<ResumeEntry> {
-        let entries = self.sessions.get_mut(agent_name)?;
-        let removed = entries.remove(&directory_key(directory));
+    /// `directory` の記録のうち `matches` を満たすものを消す。消したかどうかを返す。
+    fn remove_if(
+        &mut self,
+        agent_name: &str,
+        directory: &Path,
+        matches: impl Fn(&ResumeEntry) -> bool,
+    ) -> bool {
+        let Some(entries) = self.sessions.get_mut(agent_name) else {
+            return false;
+        };
+        let mut removed = false;
+        for key in recorded_keys(directory) {
+            if entries.get(&key).is_some_and(&matches) {
+                entries.remove(&key);
+                removed = true;
+            }
+        }
         if entries.is_empty() {
             self.sessions.remove(agent_name);
         }
         removed
     }
-
-    fn get_mut(&mut self, agent_name: &str, directory: &Path) -> Option<&mut ResumeEntry> {
-        self.sessions
-            .get_mut(agent_name)
-            .and_then(|entries| entries.get_mut(&directory_key(directory)))
-    }
-}
-
-/// `state.json` と同じパス表記で揃える。
-fn directory_key(directory: &Path) -> String {
-    crate::platform::path_key(directory)
 }
 
 /// `state.json` と同じディレクトリに置く `resume.json` のパス。
@@ -267,13 +275,10 @@ pub fn forget_atomic(
         return Ok(false);
     }
     with_locked_store(path, |store| {
-        let matches = store
-            .get(agent_name, directory)
-            .is_some_and(|entry| session.is_none_or(|id| entry.session_id == id));
-        if matches {
-            store.remove(agent_name, directory);
-        }
-        (matches, matches)
+        let removed = store.remove_if(agent_name, directory, |entry| {
+            session.is_none_or(|id| entry.session_id == id)
+        });
+        (removed, removed)
     })
 }
 
@@ -299,18 +304,21 @@ pub fn record_failure_atomic(
         return Ok(FailureOutcome::Missing);
     }
     with_locked_store(path, |store| {
-        let Some(entry) = store
-            .get_mut(agent_name, directory)
+        let Some(mut entry) = store
+            .get(agent_name, directory)
             .filter(|entry| entry.session_id == session)
+            .cloned()
         else {
             return (FailureOutcome::Missing, false);
         };
         entry.failed_resumes = entry.failed_resumes.saturating_add(1);
-        if entry.failed_resumes >= MAX_FAILED_RESUMES {
-            store.remove(agent_name, directory);
+        let failed = entry.failed_resumes;
+        if failed >= MAX_FAILED_RESUMES {
+            store.remove_if(agent_name, directory, |_| true);
             (FailureOutcome::Dropped, true)
         } else {
-            (FailureOutcome::Counted(entry.failed_resumes), true)
+            store.insert(agent_name, directory, entry);
+            (FailureOutcome::Counted(failed), true)
         }
     })
 }
@@ -678,6 +686,56 @@ mod tests {
 
         let store = ResumeStore::load_or_warn(&path);
         assert_eq!(store.get("claude", dir), Some(&second));
+    }
+
+    /// 中断を記録した綴りと違う綴りで開いても、同じ記録を再開・更新・削除する。
+    #[cfg(unix)]
+    #[test]
+    fn a_session_is_found_through_every_spelling_of_the_directory() {
+        let repo = crate::test_support::LinkedRepo::new();
+        let path = repo.temporary.path().join("resume.json");
+        save_atomic(&path, "claude", &repo.link, entry(SESSION, "p")).unwrap();
+        assert!(
+            ResumeStore::load_or_warn(&path)
+                .get("claude", &repo.real)
+                .is_some()
+        );
+        assert_eq!(
+            record_failure_atomic(&path, "claude", &repo.real, SESSION).unwrap(),
+            FailureOutcome::Counted(1)
+        );
+        assert!(forget_atomic(&path, "claude", &repo.real, Some(SESSION)).unwrap());
+        assert_eq!(ResumeStore::load_or_warn(&path), ResumeStore::default());
+    }
+
+    /// 以前の版が字面のままのキーで残した記録も再開でき、書き換えると実体のキーへ移る。
+    #[cfg(unix)]
+    #[test]
+    fn sessions_keyed_by_the_spelled_path_are_found_and_moved() {
+        let repo = crate::test_support::LinkedRepo::new();
+        let path = repo.temporary.path().join("resume.json");
+        let mut old = ResumeStore::default();
+        old.sessions.insert(
+            "claude".to_string(),
+            BTreeMap::from([(
+                repo.link.to_string_lossy().into_owned(),
+                entry(SESSION, "p"),
+            )]),
+        );
+        std::fs::write(&path, serde_json::to_string(&old).unwrap()).unwrap();
+        assert!(
+            ResumeStore::load_or_warn(&path)
+                .get("claude", &repo.link)
+                .is_some()
+        );
+
+        record_failure_atomic(&path, "claude", &repo.link, SESSION).unwrap();
+        let store = ResumeStore::load_or_warn(&path);
+        assert_eq!(store.directories_of("claude"), [path_key(&repo.real)]);
+        assert_eq!(
+            store.get("claude", &repo.link).map(|e| e.failed_resumes),
+            Some(1)
+        );
     }
 
     #[test]

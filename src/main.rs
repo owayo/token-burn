@@ -33,6 +33,47 @@ mod test_support {
         format!("'{}'", path.replace('\'', "'\\''"))
     }
 
+    /// 同じ git リポジトリを、実体のパスとシンボリックリンク経由のパスの両方で開けるようにする。
+    #[cfg(unix)]
+    pub struct LinkedRepo {
+        pub temporary: tempfile::TempDir,
+        pub real: PathBuf,
+        pub link: PathBuf,
+    }
+
+    #[cfg(unix)]
+    impl LinkedRepo {
+        pub fn new() -> Self {
+            let temporary = tempfile::tempdir().unwrap();
+            let root = temporary.path();
+            let real = root.join("real/repo");
+            std::fs::create_dir_all(&real).unwrap();
+            std::os::unix::fs::symlink(root.join("real"), root.join("link")).unwrap();
+            for args in [
+                &["init", "--quiet"][..],
+                &[
+                    "remote",
+                    "add",
+                    "origin",
+                    "https://github.com/some-user/repo.git",
+                ],
+            ] {
+                let status = std::process::Command::new("git")
+                    .arg("-C")
+                    .arg(&real)
+                    .args(args)
+                    .status()
+                    .unwrap();
+                assert!(status.success());
+            }
+            Self {
+                real,
+                link: root.join("link/repo"),
+                temporary,
+            }
+        }
+    }
+
     pub struct CwdGuard {
         original: PathBuf,
         _lock: MutexGuard<'static, ()>,

@@ -106,10 +106,8 @@ impl State {
     /// `pub` のまま残すと clippy の dead_code で落ちるので `#[cfg(test)]` へ降格している。
     #[cfg(test)]
     fn last_processed(&self, agent_name: &str, directory: &Path) -> Option<DateTime<Utc>> {
-        self.agents
-            .get(agent_name)
-            .and_then(|m| m.get(&crate::platform::path_key(directory)))
-            .copied()
+        self.last_processed_in_scope(directory, |name| name == agent_name)
+            .map(|last| last.at)
     }
 
     /// `in_scope` が true を返すエージェントの記録だけを見て、最も新しい処理記録を返す。
@@ -123,11 +121,14 @@ impl State {
         directory: &Path,
         in_scope: impl Fn(&str) -> bool,
     ) -> Option<LastProcessed> {
-        let key = crate::platform::path_key(directory);
+        let keys = crate::platform::recorded_keys(directory);
         self.agents
             .iter()
             .filter(|(name, _)| in_scope(name))
-            .filter_map(|(name, entries)| entries.get(&key).map(|ts| (name, ts)))
+            .flat_map(|(name, entries)| {
+                keys.iter()
+                    .filter_map(move |key| entries.get(key).map(|ts| (name, ts)))
+            })
             .max_by(|(a_name, a_ts), (b_name, b_ts)| {
                 a_ts.cmp(b_ts).then_with(|| b_name.cmp(a_name))
             })
@@ -138,10 +139,12 @@ impl State {
     }
 
     pub fn mark_completed(&mut self, agent_name: &str, directory: &Path) {
-        self.agents
-            .entry(agent_name.to_string())
-            .or_default()
-            .insert(crate::platform::path_key(directory), Utc::now());
+        let entries = self.agents.entry(agent_name.to_string()).or_default();
+        // 以前の版が字面のまま書いた記録を残すと、同じディレクトリが 2 件になる。
+        for key in crate::platform::recorded_keys(directory) {
+            entries.remove(&key);
+        }
+        entries.insert(crate::platform::path_key(directory), Utc::now());
     }
 }
 
@@ -488,6 +491,41 @@ mod tests {
 
         let ts = state.last_processed("claude", dir);
         assert!(ts.is_some(), "処理済みタイムスタンプが記録されるべき");
+    }
+
+    /// 片方の綴りで付けた印を、もう片方の綴りからも見つける。
+    #[cfg(unix)]
+    #[test]
+    fn a_record_is_found_through_every_spelling_of_the_directory() {
+        let repo = crate::test_support::LinkedRepo::new();
+        for (marked, queried) in [(&repo.link, &repo.real), (&repo.real, &repo.link)] {
+            let mut state = State::default();
+            state.mark_completed("claude", marked);
+            assert!(state.last_processed("claude", queried).is_some());
+        }
+    }
+
+    /// 以前の版は字面のままのパスをキーにしていた。更新後も処理済みと分かり、次の記録で
+    /// 実体のパスのキーに置き換わる。
+    #[cfg(unix)]
+    #[test]
+    fn records_keyed_by_the_spelled_path_are_found_and_replaced() {
+        let repo = crate::test_support::LinkedRepo::new();
+        let old = Utc::now() - chrono::Duration::days(1);
+        let mut state = State::default();
+        state
+            .agents
+            .entry("claude".to_string())
+            .or_default()
+            .insert(repo.link.to_string_lossy().into_owned(), old);
+        assert_eq!(state.last_processed("claude", &repo.link), Some(old));
+
+        state.mark_completed("claude", &repo.link);
+        assert_eq!(
+            state.agents["claude"].keys().collect::<Vec<_>>(),
+            [&crate::platform::path_key(&repo.real)]
+        );
+        assert!(state.last_processed("claude", &repo.real) > Some(old));
     }
 
     /// scope 内で最も新しい記録と、そのエージェント名を返す。

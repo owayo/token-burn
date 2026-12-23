@@ -1,9 +1,26 @@
 //! runner とモニターが共有する、ホストのシェル・パス・終了通知の扱い。
-#[cfg(windows)]
-use std::path::Path;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-pub fn path_key(path: &std::path::Path) -> String {
+/// 同じディレクトリかを見分けるキー。処理済み・中断の記録と、対象の重複排除に使う。
+///
+/// シンボリックリンクと、大文字小文字を区別しないボリュームでの綴りの違い（`~/github` と
+/// `~/GitHub`）を解決した実体のパスで比べる。字面で比べると同じリポジトリが別の対象になり、
+/// 2 つのワーカーが同時に編集する。片方の綴りで付けた処理済みの印も、もう片方では見つからない。
+/// 開けないパスは字面のまま使う。
+pub fn path_key(path: &Path) -> String {
+    spelled_key(&path.canonicalize().unwrap_or_else(|_| path.to_path_buf()))
+}
+
+/// `path` の記録を探すキー。先頭が [`path_key`] で、続くのは以前の版が字面のまま書いたキー。
+pub fn recorded_keys(path: &Path) -> Vec<String> {
+    let mut keys = vec![path_key(path), spelled_key(path)];
+    keys.dedup();
+    keys
+}
+
+/// パスを字面のままキーにする。Windows では、区切り文字・ドライブ文字の大文字小文字・`\\?\`
+/// の有無だけをそろえる。
+fn spelled_key(path: &Path) -> String {
     #[cfg(not(windows))]
     {
         path.to_string_lossy().into_owned()
@@ -224,6 +241,23 @@ mod tests {
             "//server/share/repo"
         );
         assert_eq!(windows_path(r"C:\Work\repo"), "C:/Work/repo");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn keys_follow_links_and_fall_back_to_the_spelling() {
+        let repo = crate::test_support::LinkedRepo::new();
+        assert_eq!(path_key(&repo.link), path_key(&repo.real));
+        assert_eq!(
+            recorded_keys(&repo.link),
+            [
+                path_key(&repo.real),
+                repo.link.to_string_lossy().into_owned()
+            ]
+        );
+
+        let missing = repo.temporary.path().join("missing");
+        assert_eq!(recorded_keys(&missing), [missing.to_string_lossy()]);
     }
 
     #[cfg(windows)]
