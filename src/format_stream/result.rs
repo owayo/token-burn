@@ -22,7 +22,7 @@ pub(crate) fn handle_result(
     write_duration(v, &usage, out)?;
     write_subagent_summary(v, out)?;
     write_token_summary(summary, out)?;
-    write_session_total(&usage, summary, out)?;
+    write_session_total(v, &usage, summary, out)?;
     write_cache_summary(summary, out)?;
     write_model_stop(summary, out)?;
     write_web_summary(summary, out)?;
@@ -321,18 +321,22 @@ fn write_token_summary(summary: &StreamSummary, out: &mut impl Write) -> Result<
     Ok(())
 }
 
-/// サブエージェント込みのセッション総消費量を表示する。
+/// メインループ以外も含めた総消費量を表示する。
 ///
-/// `result.usage` はメインループの消費しか含まない。実ログで検証したところ、
-/// `subagent_stats.spawned` が 0 のセッションでは `usage` と `modelUsage` の合計が
-/// 完全に一致し、サブエージェントを起動したセッションでは `modelUsage` 側が
-/// 最大 100 倍大きくなる（cache_read で 2,110,690 → 220,321,325 の実例）。
-/// トークン消費量そのものを目的とするツールで、見出しの `in/out` が実消費の
-/// 1/100 になり得るのは致命的なため、乖離があるときだけ総計を併記する。
+/// `result.usage` はメインループの消費しか含まない。サブエージェントを起動した
+/// セッションでは `modelUsage` 側が最大 100 倍大きくなる（実ログの cache_read で
+/// 2,110,690 → 220,321,325）。トークン消費量そのものを目的とするツールで、見出しの
+/// `in/out` が実消費の 1/100 になり得るのは致命的なため、乖離があるときだけ総計を併記する。
+///
+/// `modelUsage` には、文脈の圧縮のような Claude Code 内部の呼び出しも入る（公式の型定義の
+/// 説明。実データでは、メインにもサブエージェントにも応答の無い Haiku の入力 38,315 トークンが
+/// 計上されていた）。サブエージェントを 1 つも起動していないと分かるときは、その分を
+/// サブエージェントの消費と書かない。
 ///
 /// 比べるモデル別の値は [`FooterUsage`] の範囲（新形式ならこの実行の分）。セッションの
 /// 累計と比べると、再開したセッションでは中断前の消費がサブエージェントの分に見える。
 fn write_session_total(
+    v: &serde_json::Value,
     usage: &FooterUsage,
     summary: &StreamSummary,
     out: &mut impl Write,
@@ -353,9 +357,8 @@ fn write_session_total(
     // モデル別の値は複数 result を通じた累計、result.usage は今回のターン分。
     // 今回分だけと比べると、サブエージェントが 0 件でも 2 件目以降を
     // 「incl. subagents」と誤表示するため、メインループ側も累積して比べる。
-    if total_output <= summary.cumulative_main_output_tokens
-        && total_input <= summary.cumulative_main_input_tokens
-    {
+    let (main_input, main_output) = summary.main_loop_tokens();
+    if total_output <= main_output && total_input <= main_input {
         return Ok(());
     }
 
@@ -368,12 +371,18 @@ fn write_session_total(
     } else {
         String::new()
     };
+    let others = if v["subagent_stats"]["spawned"].as_u64() == Some(0) {
+        "internal calls"
+    } else {
+        "subagents"
+    };
     writeln!(
         out,
-        "\x1b[33m\u{1f4ca} total in:{} out:{} ({}incl. subagents)\x1b[0m",
+        "\x1b[33m\u{1f4ca} total in:{} out:{} ({}incl. {})\x1b[0m",
         format_number(total_input),
         format_number(total_output),
-        thinking
+        thinking,
+        others
     )?;
     Ok(())
 }

@@ -237,6 +237,20 @@ fn process_result_hides_session_total_without_subagents() {
     assert!(!clean.contains("incl. subagents"), "{clean}");
 }
 
+/// サブエージェントを起動していなくても、Claude Code 内部の呼び出し（圧縮など）の分だけ
+/// `modelUsage` が上回る。その分をサブエージェントの消費と書かない。
+#[test]
+fn session_total_without_subagents_is_labeled_as_internal_calls() {
+    let input = r#"{"type":"result","subtype":"success","subagent_stats":{"spawned":0},"usage":{"input_tokens":670,"output_tokens":4466},"modelUsage":{"claude-opus-5-5":{"costUSD":1.0,"inputTokens":670,"outputTokens":4466},"claude-haiku-5-5":{"costUSD":0.004,"inputTokens":38315,"outputTokens":1127}}}"#;
+    let clean = strip_ansi(&run_process(input));
+
+    assert!(
+        clean.contains("total in:38,985 out:5,593 (incl. internal calls)"),
+        "{clean}"
+    );
+    assert!(!clean.contains("incl. subagents"), "{clean}");
+}
+
 /// 複数結果では modelUsage が累計、result.usage は結果ごとの値になる。
 #[test]
 fn later_result_does_not_mistake_earlier_main_tokens_for_subagents() {
@@ -868,13 +882,28 @@ fn fresh_session_footer_is_unchanged_when_run_equals_session() {
     assert!(clean.contains("m $1.5000 (in:100 out:900)"), "{clean}");
 }
 
-/// 2 件目以降の `result` が `usage` に消費を報告しながら `model_usage_since_last_result` を
-/// `{}` にする（実データ）。モデル別の報告が欠けたターン数を伝え、値が少なく出ていると分かるようにする。
+/// メインループの応答 1 件分のストリーム（使用量を持つイベントだけ）。
+fn streamed_response(id: &str, input_tokens: u64, output_tokens: u64) -> String {
+    [
+        format!(
+            r#"{{"type":"stream_event","event":{{"type":"message_start","message":{{"id":"{id}","model":"m","usage":{{"input_tokens":{input_tokens},"output_tokens":1}}}}}}}}"#
+        ),
+        format!(
+            r#"{{"type":"stream_event","event":{{"type":"message_delta","delta":{{"stop_reason":"end_turn"}},"usage":{{"input_tokens":{input_tokens},"output_tokens":{output_tokens}}}}}}}"#
+        ),
+        r#"{"type":"stream_event","event":{"type":"message_stop"}}"#.to_string(),
+    ]
+    .join("\n")
+}
+
+/// 前の `result` の後に応答が届いたのに `model_usage_since_last_result` が `{}` なら、モデル別の
+/// 報告が欠けている。そのターン数を伝え、値が少なく出ていると分かるようにする。
 #[test]
 fn unreported_model_usage_is_called_out_as_an_undercount() {
     let first = r#"{"type":"result","num_turns":10,"total_cost_usd":2.0,"usage":{"input_tokens":100,"output_tokens":50},"modelUsage":{"m":{"inputTokens":100,"outputTokens":50,"costUSD":2.0}},"model_usage_since_last_result":{"m":{"inputTokens":100,"outputTokens":50,"costUSD":2.0}}}"#;
     let second = r#"{"type":"result","num_turns":14,"total_cost_usd":2.0,"usage":{"input_tokens":30,"output_tokens":11048},"modelUsage":{"m":{"inputTokens":100,"outputTokens":50,"costUSD":2.0}},"model_usage_since_last_result":{}}"#;
-    let clean = strip_ansi(&run_process(&[first, second].join("\n")));
+    let response = streamed_response("msg_2", 30, 11048);
+    let clean = strip_ansi(&run_process(&[first, &response, second].join("\n")));
     let notes: Vec<_> = clean
         .lines()
         .filter(|line| line.contains("model usage not reported"))
@@ -884,6 +913,49 @@ fn unreported_model_usage_is_called_out_as_an_undercount() {
         ["   model usage not reported for 14 turns (cost and model totals undercount)"],
         "{clean}"
     );
+}
+
+/// 背景のタスクを待って保留された `result` は、まとめて書かれる（実データでは 5 件が 3 ミリ秒の
+/// うちに続いた）。全ターンの消費は最初の 1 件に入り、続く `result` の
+/// `model_usage_since_last_result` は `{}` になる。消費は集計に入っているので、漏れがあるとも、
+/// サブエージェントが消費したとも書かない。
+#[test]
+fn results_released_together_are_neither_undercounted_nor_blamed_on_subagents() {
+    let model_usage = r#"{"m":{"inputTokens":130,"outputTokens":1050,"costUSD":2.0}}"#;
+    let first = format!(
+        r#"{{"type":"result","num_turns":10,"total_cost_usd":2.0,"subagent_stats":{{"spawned":0}},"usage":{{"input_tokens":100,"output_tokens":50}},"modelUsage":{model_usage},"model_usage_since_last_result":{model_usage}}}"#
+    );
+    let second = format!(
+        r#"{{"type":"result","num_turns":14,"total_cost_usd":2.0,"subagent_stats":{{"spawned":0}},"usage":{{"input_tokens":30,"output_tokens":1000}},"modelUsage":{model_usage},"model_usage_since_last_result":{{}}}}"#
+    );
+    let input = [
+        streamed_response("msg_1", 100, 50),
+        streamed_response("msg_2", 30, 1000),
+        first,
+        second,
+    ]
+    .join("\n");
+    let clean = strip_ansi(&run_process(&input));
+    assert_eq!(clean.matches("💰 $2.0000\n").count(), 2, "{clean}");
+    assert!(!clean.contains("not reported"), "{clean}");
+    assert!(!clean.contains("total in:"), "{clean}");
+}
+
+/// 応答ごとの使用量は、`message_delta` が複数回届いても 1 応答につき 1 回だけ数える。
+#[test]
+fn streamed_usage_counts_each_response_once() {
+    let delta = r#"{"type":"stream_event","event":{"type":"message_delta","delta":{},"usage":{"output_tokens":40}}}"#;
+    let result = r#"{"type":"result","total_cost_usd":1.0,"usage":{"input_tokens":1,"output_tokens":1},"modelUsage":{"m":{"inputTokens":200,"outputTokens":100,"costUSD":1.0}}}"#;
+    let input = [
+        &streamed_response("msg_1", 100, 50),
+        delta,
+        &streamed_response("msg_2", 100, 50),
+        result,
+    ]
+    .join("\n");
+    // メインは入力 200・出力 90（40 + 50）。モデル別の合計（100）との差 10 は、メイン以外の消費。
+    let clean = strip_ansi(&run_process(&input));
+    assert!(clean.contains("total in:200 out:100"), "{clean}");
 }
 
 /// 何もしなかった通知のターン（usage 0・since `{}`）は、欠けたものとして数えない。

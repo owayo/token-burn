@@ -21,11 +21,57 @@ pub(crate) struct StreamSummary {
     pub(crate) stop_reason: Option<String>,
     pub(crate) usage: UsageSummary,
     /// 各 `result.usage` はその結果のターン分だけなので、比較用に累積する。
-    pub(crate) cumulative_main_input_tokens: u64,
-    pub(crate) cumulative_main_output_tokens: u64,
+    cumulative_main_input_tokens: u64,
+    cumulative_main_output_tokens: u64,
+    /// ストリームで受け取った、メインループの応答ごとの使用量。
+    streamed_main: StreamedMainUsage,
     /// この実行（このプロセス）のモデル別使用量。`model_usage_since_last_result` を持たない
     /// 旧形式では `None` のまま。
     pub(crate) run_models: Option<RunModelUsage>,
+}
+
+/// ストリーム（`message_start` / `message_delta`）から数えた、メインループの使用量。
+///
+/// Claude Code は背景のタスクが走っている間 `result` を保留し、後でまとめて書く（実データでは
+/// 5 件が 3 ミリ秒のうちに続いた）。まとめて書かれた最初の `result` のモデル別の値には、
+/// 後に続く `result` のターンの消費も入っているのに、`result.usage` を足した値にはまだ
+/// 入っていない。応答ごとの使用量は `result` より先に届くので、その時点までにメインループが
+/// 消費した分はこちらで分かる（同じ実行で、全 `result.usage` の合計と完全に一致した）。
+#[derive(Default)]
+struct StreamedMainUsage {
+    /// 前の応答までの合計。
+    input_tokens: u64,
+    output_tokens: u64,
+    /// 受信中か直前に終わった応答の使用量。`message_delta` は 1 応答の中での累計を持つので、
+    /// 次の応答が始まるまで合計へは足さない。
+    current: UsageSummary,
+    /// 直前の `result` より後に、使用量の付いた応答が終わったか。
+    completed_since_result: bool,
+}
+
+impl StreamedMainUsage {
+    fn start(&mut self, usage: Option<&serde_json::Value>) {
+        self.input_tokens = self.total_input_tokens();
+        self.output_tokens = self.total_output_tokens();
+        self.current = UsageSummary::default();
+        self.current.merge_from_value(usage);
+    }
+
+    fn finish(&mut self, usage: Option<&serde_json::Value>) {
+        self.current.merge_from_value(usage);
+        self.completed_since_result |=
+            self.current.total_input_tokens() > 0 || self.current.output_tokens > 0;
+    }
+
+    fn total_input_tokens(&self) -> u64 {
+        self.input_tokens
+            .saturating_add(self.current.total_input_tokens())
+    }
+
+    fn total_output_tokens(&self) -> u64 {
+        self.output_tokens
+            .saturating_add(self.current.output_tokens)
+    }
 }
 
 /// `result.model_usage_since_last_result` を足し合わせた、この実行のモデル別使用量。
@@ -39,13 +85,16 @@ pub(crate) struct StreamSummary {
 pub(crate) struct RunModelUsage {
     /// モデル ID ごとの合計。キー順は `modelUsage`（serde_json の `Map`）と同じ昇順。
     pub(crate) models: BTreeMap<String, ModelTotals>,
-    /// モデル別の報告が欠けたターン数（`result.usage` は消費を報告しているのに
-    /// `model_usage_since_last_result` が空か欠けていた `result` の `num_turns` の合計）。
+    /// モデル別の報告が欠けたターン数（前の `result` の後にメインループの応答が届いて
+    /// いるのに、`model_usage_since_last_result` が空か欠けていた `result` の `num_turns` の
+    /// 合計）。
     ///
-    /// 実データでは、バックグラウンドのサブエージェントの完了通知で走る 2 件目以降の
-    /// `result` が、`usage` に 14 ターン・出力 11,048 トークンを報告しながら
-    /// `model_usage_since_last_result` を `{}` とし、`modelUsage` と `total_cost_usd` も
-    /// 1 件目から変えなかった。これらのターンの消費はどの集計にも入っていない。
+    /// `usage` が消費を報告し `model_usage_since_last_result` が `{}` というだけでは、報告が
+    /// 欠けたとは言えない。保留されていた `result` がまとめて書かれると、全ターンの消費が
+    /// 最初の 1 件に入り、続く `result` は `{}` になる（[`StreamedMainUsage`]）。それだけで
+    /// 数えていた頃は、消費がすべて集計に入っている実行（応答ごとの使用量の合計と
+    /// `modelUsage` のキャッシュの読み書きが一致）で「253 ターン分が集計に入っていない」と
+    /// 誤って警告していた。
     pub(crate) unreported_turns: u64,
     /// モデル別の報告が欠けた `result` があったか（ターン数が 0 と報告された場合も含む）。
     pub(crate) incomplete: bool,
@@ -137,6 +186,7 @@ impl StreamSummary {
             self.message_id = Some(id.to_string());
         }
         self.usage.merge_from_value(value.get("usage"));
+        self.streamed_main.start(value.get("usage"));
     }
 
     pub(crate) fn update_from_message_delta(&mut self, event: &serde_json::Value) {
@@ -144,6 +194,7 @@ impl StreamSummary {
             self.stop_reason = Some(stop_reason.to_string());
         }
         self.usage.merge_from_value(event.get("usage"));
+        self.streamed_main.finish(event.get("usage"));
     }
 
     pub(crate) fn update_from_result(
@@ -169,6 +220,21 @@ impl StreamSummary {
             .saturating_add(result_usage.output_tokens);
         self.usage.merge_from_value(value.get("usage"));
         self.update_run_models(value, &result_usage);
+        self.streamed_main.completed_since_result = false;
+    }
+
+    /// この実行でメインループが消費した入力・出力トークン。
+    ///
+    /// `result.usage` の合計と、ストリームで届いた応答の合計の大きい方を採る。`result` が
+    /// 保留されている間は前者が、API リトライ後のようにストリームを伴わない応答があると
+    /// 後者が少なくなる。
+    pub(crate) fn main_loop_tokens(&self) -> (u64, u64) {
+        (
+            self.cumulative_main_input_tokens
+                .max(self.streamed_main.total_input_tokens()),
+            self.cumulative_main_output_tokens
+                .max(self.streamed_main.total_output_tokens()),
+        )
     }
 
     /// この実行のモデル別使用量へ `model_usage_since_last_result` を足す。
@@ -178,6 +244,7 @@ impl StreamSummary {
         result_usage: &UsageSummary,
     ) {
         let reports_usage = result_usage.total_input_tokens() > 0 || result_usage.output_tokens > 0;
+        let responded = self.streamed_main.completed_since_result;
         let turns = value
             .get("num_turns")
             .and_then(|turns| turns.as_u64())
@@ -201,7 +268,7 @@ impl StreamSummary {
                 reported = true;
             }
         }
-        if reports_usage && !reported {
+        if reports_usage && responded && !reported {
             run.incomplete = true;
             run.unreported_turns = run.unreported_turns.saturating_add(turns);
         }
