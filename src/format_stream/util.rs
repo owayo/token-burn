@@ -136,9 +136,25 @@ pub(crate) fn first_non_empty_string<'a>(value: &'a serde_json::Value, keys: &[&
         .unwrap_or("")
 }
 
+/// 空白の並びを 1 つに畳んで 1 行にし、`max` 文字に切り詰める。
+///
+/// エスケープシーケンスは畳む前に除く。閉じていない OSC などは改行で終わるとみなすので
+/// （[`skip_escape`]）、改行を先に空白へ変えると、後ろの本文まで一緒に消える。
 pub(crate) fn truncate_inline(s: &str, max: usize) -> String {
-    let normalized = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let normalized = without_controls(s)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
     truncate_str(&normalized, max)
+}
+
+/// [`sanitize`] した文字列。除くものが無ければ（ほとんどの場合）写さない。
+pub(crate) fn without_controls(s: &str) -> Cow<'_, str> {
+    if has_terminal_controls(s) {
+        Cow::Owned(sanitize(s))
+    } else {
+        Cow::Borrowed(s)
+    }
 }
 
 /// サブエージェント由来の行に付ける帰属表示（` @<タスク名>`）を組み立てる。
@@ -213,6 +229,9 @@ pub(crate) fn tool_result_text(content: &serde_json::Value) -> Cow<'_, str> {
 /// `content` 形式にも対応する。
 pub(crate) fn extract_tool_result_summary(content: &serde_json::Value) -> String {
     let raw = tool_result_text(content);
+    // 行に分ける前に除く。先頭の行が画面の消去などのエスケープシーケンスだけだと、除いた後に
+    // 何も残らず、次の行にある理由が出ない。
+    let raw = without_controls(&raw);
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return String::new();
@@ -261,13 +280,7 @@ pub(crate) fn format_byte_size(bytes: u64) -> String {
 /// ペインの画面と tmux のスクロールバックを消し、OSC でタイトルやクリップボードを
 /// 書き換え得た。制御文字を含まない文字列（ほとんど）は除去の処理を通らない。
 pub(crate) fn truncate_str(s: &str, max: usize) -> String {
-    let sanitized;
-    let s = if has_terminal_controls(s) {
-        sanitized = sanitize(s);
-        sanitized.as_str()
-    } else {
-        s
-    };
+    let s = without_controls(s);
     let mut iter = s
         .chars()
         .map(|ch| if ch == '\n' || ch == '\r' { ' ' } else { ch });

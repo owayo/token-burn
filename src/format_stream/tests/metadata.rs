@@ -936,10 +936,17 @@ fn tool_result_metadata_webfetch_http_without_code_text() {
 
 #[test]
 fn tool_result_metadata_websearch_results_and_duration() {
-    // 実 jsonl の WebSearch 結果: 検索結果件数と所要時間（秒の float）を表示する
+    // WebSearch の結果: 検索結果件数と所要時間（秒の float）を表示する
     let value = serde_json::json!({
         "query": "example query",
-        "results": [{"title": "a"}, {"title": "b"}, {"title": "c"}],
+        "results": [
+            {"tool_use_id": "srvtoolu_1", "content": [
+                {"title": "a", "url": "https://example.com/a"},
+                {"title": "b", "url": "https://example.com/b"},
+                {"title": "c", "url": "https://example.com/c"}
+            ]},
+            "The search found three pages."
+        ],
         "durationSeconds": 6.919656833999994,
         "searchCount": 1
     });
@@ -950,6 +957,54 @@ fn tool_result_metadata_websearch_results_and_duration() {
     assert!(metadata.contains("duration:6.9s"), "{metadata}");
     // searchCount が 1 の通常ケースはノイズを避けるため表示しない
     assert!(!metadata.contains("searches:"), "{metadata}");
+}
+
+/// `results` の要素の数ではなく、見つかったページの数を出す。
+#[test]
+fn search_results_are_counted_by_hit() {
+    let page = serde_json::json!({"title": "a", "url": "https://example.com/a"});
+    for (results, expected) in [
+        // 2 回検索して、合わせて 3 件
+        (
+            serde_json::json!([
+                {"tool_use_id": "1", "content": [page, page]},
+                {"tool_use_id": "2", "content": [page]},
+                "summary"
+            ]),
+            3,
+        ),
+        // 何も見つからなかった検索と、失敗した検索
+        (
+            serde_json::json!([{"tool_use_id": "1", "content": []}, "No results."]),
+            0,
+        ),
+        (
+            serde_json::json!([{"tool_use_id": "1", "content": {"error_code": "unavailable"}}]),
+            0,
+        ),
+        // 要素がそのまま 1 件の結果になっている検索ツール
+        (
+            serde_json::json!([page, {"title": "b", "content": "body"}]),
+            2,
+        ),
+    ] {
+        let metadata = tool_result_metadata(&serde_json::json!({"results": results}));
+        assert_eq!(metadata, format!("results:{expected}"), "{results}");
+    }
+}
+
+/// エスケープシーケンスだけの行を最初の行とみなさない。閉じていないシーケンスは改行で終わる。
+#[test]
+fn result_summaries_skip_lines_made_of_escape_sequences() {
+    let text = "\x1b[2J\x1b[H\n\x1b]0;title\nactual message\n";
+    assert_eq!(
+        tool_result_string_summary(&serde_json::json!(text)).as_deref(),
+        Some("result:actual message")
+    );
+    assert_eq!(
+        extract_tool_result_summary(&serde_json::json!(text)),
+        "actual message"
+    );
 }
 
 #[test]

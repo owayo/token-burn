@@ -4,6 +4,9 @@
 
 use crate::format_stream::util::{first_string, format_timeout_ms, truncate_inline, truncate_str};
 
+/// 1 行の詳細の最大の長さ。どのツールの詳細も、値ごとの切り詰めでこれより短く収まる。
+const MAX_DETAIL: usize = 400;
+
 /// ツール固有の表示処理の結果。
 /// `Handled` はそのツールが文字列を確定した状態（空文字を含む）、
 /// `Fallback` は条件不足で汎用フォールバックに委ねる状態を表す。
@@ -20,10 +23,13 @@ pub(crate) fn extract_tool_detail(tool_name: &str, input_json: &str) -> String {
         Err(_) => return unparseable_input_detail(input_json),
     };
 
-    match tool_specific_detail(tool_name, &v) {
+    let detail = match tool_specific_detail(tool_name, &v) {
         DetailResult::Handled(detail) => detail,
         DetailResult::Fallback => generic_tool_detail(&v).unwrap_or_default(),
-    }
+    };
+    // 値はツールの入力（モデルの出力）なので何でも入り得る。値ごとの切り詰めが漏れても、
+    // 1 行に収まり制御文字を含まないことをここで保証する。
+    truncate_str(&detail, MAX_DETAIL)
 }
 
 /// ツール入力（ストリーミングで蓄積した `input_json_delta`）が JSON として
@@ -189,12 +195,12 @@ fn detail_grep_or_glob(v: &serde_json::Value) -> DetailResult {
     if let Some(output_mode) = v["output_mode"].as_str()
         && !output_mode.is_empty()
     {
-        attrs.push(format!("mode:{output_mode}"));
+        attrs.push(format!("mode:{}", truncate_inline(output_mode, 40)));
     }
     if let Some(search_type) = v["type"].as_str()
         && !search_type.is_empty()
     {
-        attrs.push(format!("type:{search_type}"));
+        attrs.push(format!("type:{}", truncate_inline(search_type, 40)));
     }
     if !glob.is_empty() {
         attrs.push(format!("glob:{}", truncate_str(glob, 40)));
@@ -258,9 +264,13 @@ fn detail_task_or_agent(v: &serde_json::Value) -> DetailResult {
         // name は SendMessage で参照する識別子（例: review-core）で、それだけでは
         // 何をするエージェントか分からない。実データでは name 付き起動の大半が
         // description も持つため、両方あるときは併記する。
-        format!("{} \u{2014} {}", name, truncate_str(desc, 70))
+        format!(
+            "{} \u{2014} {}",
+            truncate_inline(name, 40),
+            truncate_str(desc, 70)
+        )
     } else if !name.is_empty() {
-        name.to_string()
+        truncate_inline(name, 80)
     } else if !desc.is_empty() {
         truncate_str(desc, 80)
     } else if !prompt.is_empty() {
@@ -270,7 +280,7 @@ fn detail_task_or_agent(v: &serde_json::Value) -> DetailResult {
     };
     let mut attrs = Vec::new();
     if !agent_type.is_empty() {
-        attrs.push(agent_type.to_string());
+        attrs.push(truncate_inline(agent_type, 60));
     }
     if v["run_in_background"].as_bool() == Some(true) {
         attrs.push("background".to_string());
@@ -280,12 +290,12 @@ fn detail_task_or_agent(v: &serde_json::Value) -> DetailResult {
     if let Some(model) = v["model"].as_str()
         && !model.is_empty()
     {
-        attrs.push(format!("model:{model}"));
+        attrs.push(format!("model:{}", truncate_inline(model, 60)));
     }
     if let Some(isolation) = v["isolation"].as_str()
         && !isolation.is_empty()
     {
-        attrs.push(format!("isolation:{isolation}"));
+        attrs.push(format!("isolation:{}", truncate_inline(isolation, 40)));
     }
     if !detail.is_empty() && !attrs.is_empty() {
         return DetailResult::Handled(format!("{} ({})", detail, attrs.join(", ")));
@@ -304,7 +314,7 @@ fn detail_team_create(v: &serde_json::Value) -> DetailResult {
     if let Some(team) = v["team_name"].as_str()
         && !team.is_empty()
     {
-        return DetailResult::Handled(team.to_string());
+        return DetailResult::Handled(truncate_inline(team, 80));
     }
     DetailResult::Fallback
 }
@@ -321,10 +331,11 @@ fn detail_write(v: &serde_json::Value) -> String {
 fn detail_skill(v: &serde_json::Value) -> String {
     let skill = v["skill"].as_str().unwrap_or("");
     let args = v["args"].as_str().unwrap_or("");
+    let skill = truncate_inline(skill, 80);
     if !args.is_empty() {
         return format!("{} ({})", skill, truncate_str(args, 60));
     }
-    skill.to_string()
+    skill
 }
 
 /// TodoWrite: 完了済み/全体の件数を表示。todos が配列でなければ汎用フォールバックへ。
@@ -556,13 +567,13 @@ fn detail_task_update(v: &serde_json::Value) -> DetailResult {
     let owner = v["owner"].as_str().unwrap_or("");
     let mut parts = Vec::new();
     if !task_id.is_empty() {
-        parts.push(format!("task {task_id}"));
+        parts.push(format!("task {}", truncate_inline(task_id, 60)));
     }
     if !status.is_empty() {
-        parts.push(format!("status:{status}"));
+        parts.push(format!("status:{}", truncate_inline(status, 40)));
     }
     if !owner.is_empty() {
-        parts.push(format!("owner:{owner}"));
+        parts.push(format!("owner:{}", truncate_inline(owner, 40)));
     }
     if !subject.is_empty() {
         let label = truncate_inline(subject, 60);
@@ -743,12 +754,12 @@ fn detail_tavily_search(v: &serde_json::Value) -> DetailResult {
         if let Some(time_range) = v["time_range"].as_str()
             && !time_range.is_empty()
         {
-            attrs.push(format!("range={time_range}"));
+            attrs.push(format!("range={}", truncate_inline(time_range, 20)));
         }
         if let Some(search_depth) = v["search_depth"].as_str()
             && !search_depth.is_empty()
         {
-            attrs.push(format!("depth={search_depth}"));
+            attrs.push(format!("depth={}", truncate_inline(search_depth, 20)));
         }
         // topic=news はニュース索引への切り替え、days はその遡及日数で、いずれも
         // 検索対象そのものを変える。実データの `topic:news days:8` は time_range を
@@ -756,7 +767,7 @@ fn detail_tavily_search(v: &serde_json::Value) -> DetailResult {
         if let Some(topic) = v["topic"].as_str()
             && !topic.is_empty()
         {
-            attrs.push(format!("topic={topic}"));
+            attrs.push(format!("topic={}", truncate_inline(topic, 20)));
         }
         if let Some(days) = v["days"].as_u64() {
             attrs.push(format!("days={days}"));
@@ -810,7 +821,7 @@ fn detail_tavily_extract(v: &serde_json::Value) -> DetailResult {
     if let Some(depth) = v["extract_depth"].as_str()
         && !depth.is_empty()
     {
-        attrs.push(format!("depth:{depth}"));
+        attrs.push(format!("depth:{}", truncate_inline(depth, 20)));
     }
     if attrs.is_empty() {
         DetailResult::Handled(truncate_inline(first, 100))
@@ -836,13 +847,13 @@ fn detail_codex(v: &serde_json::Value) -> DetailResult {
         attrs.push(truncate_inline(cwd, 50));
     }
     if !model.is_empty() {
-        attrs.push(format!("model:{model}"));
+        attrs.push(format!("model:{}", truncate_inline(model, 60)));
     }
     if !sandbox.is_empty() {
-        attrs.push(format!("sandbox:{sandbox}"));
+        attrs.push(format!("sandbox:{}", truncate_inline(sandbox, 40)));
     }
     if !approval_policy.is_empty() {
-        attrs.push(format!("approval:{approval_policy}"));
+        attrs.push(format!("approval:{}", truncate_inline(approval_policy, 40)));
     }
     if !attrs.is_empty() && !prompt.is_empty() {
         return DetailResult::Handled(format!(
@@ -901,8 +912,6 @@ fn detail_context7_query_docs(v: &serde_json::Value) -> DetailResult {
     DetailResult::Fallback
 }
 
-/// 汎用フォールバック: よくあるフィールド名を優先順に試行する。
-/// `as_str()` が `Some` を返した時点で（空文字でも）即 return する現状挙動を保持する。
 /// BashOutput: 出力を取得する対象の background bash の id を表示する。
 /// 入力は `{"bash_id":"..."}`（任意で `filter`）。bash_id は generic_tool_detail の
 /// 候補キーに無く、専用化しないと空表示になるため個別ハンドラを設ける。
@@ -984,6 +993,8 @@ fn detail_slash_command(v: &serde_json::Value) -> DetailResult {
     DetailResult::Handled(truncate_inline(command, 100))
 }
 
+/// 汎用フォールバック: よくあるフィールド名を優先順に試行する。
+/// `as_str()` が `Some` を返した時点で（空文字でも）即 return する現状挙動を保持する。
 fn generic_tool_detail(v: &serde_json::Value) -> Option<String> {
     for key in [
         "file_path",

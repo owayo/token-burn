@@ -995,3 +995,129 @@ fn tavily_search_without_filters_keeps_previous_output() {
         "got: {detail}"
     );
 }
+
+/// ツールの入力はモデルの出力なので、どの項目にも何でも入り得る。1 項目ずつ異常な値に替えて、
+/// 詳細が短い 1 行のままで、ほかの項目の表示を巻き込まないことを確かめる。
+#[test]
+fn no_tool_input_can_break_the_detail_line() {
+    const TOOLS: [&str; 33] = [
+        "Read",
+        "Edit",
+        "Bash",
+        "BashOutput",
+        "Grep",
+        "Glob",
+        "Task",
+        "Agent",
+        "TeamCreate",
+        "Write",
+        "Skill",
+        "SlashCommand",
+        "TodoWrite",
+        "ScheduleWakeup",
+        "WebFetch",
+        "WebSearch",
+        "ToolSearch",
+        "Monitor",
+        "SendMessage",
+        "TaskCreate",
+        "TaskGet",
+        "TaskList",
+        "TaskUpdate",
+        "TaskStop",
+        "TaskOutput",
+        "Workflow",
+        "AskUserQuestion",
+        "mcp__tavily__tavily_search",
+        "mcp__tavily__tavily_extract",
+        "mcp__codex__codex",
+        "mcp__context7__resolve-library-id",
+        "mcp__context7__query-docs",
+        "UnknownTool",
+    ];
+    const TEXTS: [&str; 48] = [
+        "activeForm",
+        "approval-policy",
+        "args",
+        "bash_id",
+        "command",
+        "condition",
+        "content",
+        "cwd",
+        "description",
+        "end_date",
+        "extract_depth",
+        "file_path",
+        "filter",
+        "glob",
+        "id",
+        "isolation",
+        "libraryId",
+        "libraryName",
+        "message",
+        "mode",
+        "model",
+        "name",
+        "output_mode",
+        "owner",
+        "path",
+        "pattern",
+        "prompt",
+        "query",
+        "reason",
+        "recipient",
+        "sandbox",
+        "scriptPath",
+        "search_depth",
+        "skill",
+        "start_date",
+        "status",
+        "subagent_type",
+        "subject",
+        "summary",
+        "taskId",
+        "task_id",
+        "team_name",
+        "time_range",
+        "to",
+        "topic",
+        "type",
+        "url",
+        "view_range",
+    ];
+    const LISTS: [&str; 4] = ["exclude_domains", "include_domains", "task_ids", "urls"];
+    let put = |input: &mut serde_json::Value, key: &str, text: &str| {
+        input[key] = if LISTS.contains(&key) {
+            serde_json::json!([text])
+        } else if key == "questions" {
+            serde_json::json!([{"header": text, "question": text}])
+        } else {
+            serde_json::json!(text)
+        };
+    };
+    let keys: Vec<&str> = [&TEXTS[..], &LISTS[..], &["questions"]].concat();
+    // 閉じたシーケンス、行の途中で終わるシーケンス、末尾まで続くシーケンスと、単独の制御文字。
+    let dirty = "\x1b[31ma\u{7}\u{9b}\x1bPevil\r\nb\x1b]0;evil";
+    let long = "x".repeat(5_000);
+    for tool in TOOLS {
+        let detail = |keys: &[&str], text: &str| {
+            let mut input = serde_json::json!({});
+            for key in keys {
+                put(&mut input, key, text);
+            }
+            extract_tool_detail(tool, &input.to_string())
+        };
+        // Write の content は中身ではなく行数だけを出すので、改行を含む値では比べられない。
+        let mut keys = keys.clone();
+        keys.retain(|key| (tool, *key) != ("Write", "content"));
+        // ほかの項目の代わりに出す項目は 1 つだけの入力で、組み合わせて出す項目は全部入りで通る。
+        for key in &keys {
+            assert_eq!(detail(&[key], dirty), detail(&[key], "a b"), "{tool} {key}");
+            let length = detail(&[key], &long).chars().count();
+            assert!(length <= 104, "{tool} {key}: {length}");
+        }
+        assert_eq!(detail(&keys, dirty), detail(&keys, "a b"), "{tool}");
+        let length = detail(&keys, &long).chars().count();
+        assert!(length < 400, "{tool}: {length}");
+    }
+}

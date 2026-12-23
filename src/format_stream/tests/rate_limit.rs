@@ -242,6 +242,47 @@ fn process_rate_limit_rejected_touches_stop_file() {
     );
 }
 
+/// `rateLimitType` は表示と停止ファイルの両方に入る。制御文字や長すぎる値をそのまま書かない。
+#[test]
+fn a_malformed_limit_type_cannot_break_the_output_or_the_stop_file() {
+    for status in ["rejected", "allowed_warning", "allowed"] {
+        for name in [
+            "seven\x1b[2J_day\x1b]0;evil".to_string(),
+            "seven_day\n".to_string() + &"x".repeat(5_000),
+        ] {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let stop_file = tmp.path().join("stop");
+            let input = serde_json::json!({"type": "rate_limit_event", "rate_limit_info": {
+                "status": status,
+                "rateLimitType": name,
+                "utilization": 0.97,
+                "resetsAt": 1776009600,
+                "overageStatus": "allowed",
+                "isUsingOverage": true,
+            }});
+            let output = run_process_with_opts(&input.to_string(), None, Some(&stop_file), 95);
+            let clean = strip_ansi(&output);
+            assert!(clean.contains("seven_day"), "{status}: {clean:?}");
+            assert!(!clean.contains("evil"), "{status}: {clean:?}");
+            assert_eq!(clean.trim_end().lines().count(), 1, "{status}: {clean:?}");
+            assert!(clean.chars().count() < 300, "{status}: {clean:?}");
+            assert!(
+                !clean.trim_end().chars().any(char::is_control),
+                "{status}: {clean:?}"
+            );
+            if status != "allowed" {
+                let reason = std::fs::read_to_string(&stop_file).unwrap();
+                assert!(reason.contains("seven_day"), "{status}: {reason:?}");
+                assert!(
+                    !reason.trim_end().chars().any(char::is_control),
+                    "{status}: {reason:?}"
+                );
+                assert!(reason.chars().count() < 300, "{status}: {reason:?}");
+            }
+        }
+    }
+}
+
 #[test]
 fn process_rate_limit_custom_threshold() {
     let tmp = tempfile::TempDir::new().unwrap();

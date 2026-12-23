@@ -104,6 +104,28 @@ fn diff_truncates_long_changes() {
     );
 }
 
+/// 圧縮済みのファイルや埋め込みデータを編集すると、1 行が何万文字にもなる。
+#[test]
+fn diff_lines_are_cut_and_carry_no_controls() {
+    let long = "x".repeat(20_000);
+    for (old, new) in [
+        (long.as_str(), "short"),
+        ("short", long.as_str()),
+        (long.as_str(), ""),
+        ("", long.as_str()),
+    ] {
+        let clean = strip_ansi(&format_diff_lines(old, new));
+        for line in clean.lines() {
+            assert!(line.chars().count() < 520, "{}", line.chars().count());
+        }
+        assert!(clean.contains("..."), "省略したことが分かる");
+    }
+    let clean = strip_ansi(&format_diff_lines("a\x1b]0;evil\nb\u{7}", "c\x1b[2Jd"));
+    assert!(clean.contains("- a\n"), "{clean:?}");
+    assert!(clean.contains("- b\n"), "{clean:?}");
+    assert!(clean.contains("+ cd\n"), "{clean:?}");
+}
+
 #[test]
 fn diff_single_line_change() {
     let diff = format_diff_lines("old line", "new line");

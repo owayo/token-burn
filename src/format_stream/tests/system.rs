@@ -245,6 +245,28 @@ fn hook_name_empty_falls_back_to_hook_event() {
 }
 
 #[test]
+fn hook_names_and_outcomes_are_shown_as_short_plain_text() {
+    let long = "x".repeat(5_000);
+    let out = render(
+        &serde_json::json!({
+            "type": "system",
+            "subtype": "hook_response",
+            "hook_name": format!("Stop\x1b]0;evil\n{long}"),
+            "outcome": format!("er\x1b[2Jror{long}"),
+            "output": "boom",
+            "exit_code": 1,
+        })
+        .to_string(),
+    );
+    assert!(out.contains("Hook Stop xxx"), "{out:?}");
+    assert!(out.contains("outcome:errorxxx"), "{out:?}");
+    assert!(out.contains("boom"), "{out:?}");
+    assert!(!out.contains("evil"), "{out:?}");
+    assert_eq!(out.trim_end().lines().count(), 1, "{out:?}");
+    assert!(out.chars().count() < 250, "{out:?}");
+}
+
+#[test]
 fn hook_started_is_ignored() {
     // hook_started は開始通知で出力を伴わないため無視する。
     let out = render(r#"{"type":"system","subtype":"hook_started","hook_name":"PostToolUse"}"#);

@@ -5,7 +5,7 @@ use anyhow::Result;
 use std::io::Write;
 use std::path::Path;
 
-use crate::format_stream::util::truncate_str;
+use crate::format_stream::util::{truncate_inline, truncate_str};
 use crate::rate_control::{
     self, Basis, Decision, PauseCause, PauseSource, WindowKind, WindowObservation,
 };
@@ -113,7 +113,7 @@ pub(crate) fn handle_rate_limit_event(
             }
         }
         "rejected" => {
-            let limit_type = info["rateLimitType"].as_str().unwrap_or("");
+            let limit_type = limit_type(info);
             let windows = gating_windows(info);
             // 実データの rejected は overageStatus / overageResetsAt / isUsingOverage を
             // 伴う。これらを落とすと「resets <5時間枠の時刻>」だけが残り、実際には超過枠
@@ -161,6 +161,12 @@ pub(crate) fn handle_rate_limit_event(
     Ok(())
 }
 
+/// 主語になっている枠の種類（`rateLimitType`）。画面にも停止・一時停止のファイルの理由にも
+/// 入るので、1 行の短い文字列にする。
+fn limit_type(info: &serde_json::Value) -> String {
+    truncate_inline(info["rateLimitType"].as_str().unwrap_or(""), 40)
+}
+
 /// `allowed` / `allowed_warning` の閾値判定。
 ///
 /// `unifiedWindows` があるときは枠ごとの実測値で判定する。無い古い形式では枠の種類が
@@ -177,7 +183,7 @@ fn decide(info: &serde_json::Value, windows: &[GatingWindow], threshold: u8) -> 
     // `unifiedWindows` を持たない形式へのフォールバック。overage は実行を止める枠では
     // ないため、その使用率では停止しない（判定基準が無い曖昧な警告では fail-open に
     // 倒す。本当に枯れていれば `rejected` か、実行を止める枠側の警告として届く）。
-    let limit_type = info["rateLimitType"].as_str().unwrap_or("");
+    let limit_type = limit_type(info);
     if limit_type == OVERAGE_TYPE {
         return Decision::Proceed;
     }
@@ -195,7 +201,7 @@ fn decide(info: &serde_json::Value, windows: &[GatingWindow], threshold: u8) -> 
     let label = if limit_type.is_empty() {
         "unknown"
     } else {
-        limit_type
+        &limit_type
     };
     let observation = WindowObservation::new(kind, label, utilization_percent(utilization))
         .with_reset_at(info["resetsAt"].as_i64());
@@ -281,7 +287,7 @@ fn write_auto_stop(
     // `surpassedThreshold` はサーバーが top-level の `rateLimitType` について通過を
     // 報告した閾値。停止理由が別の枠になったとき（overage の警告イベントに含まれる
     // 5 時間枠が閾値を超えた場合など）に併記すると、その枠の警告閾値だと誤読される。
-    let surpassed = if basis.window == info["rateLimitType"].as_str().unwrap_or("") {
+    let surpassed = if basis.window == limit_type(info) {
         format_surpassed_threshold(info)
     } else {
         String::new()
@@ -314,7 +320,7 @@ fn write_auto_pause(
     windows: &[GatingWindow],
     threshold: u8,
 ) -> Result<()> {
-    let surpassed = if basis.window == info["rateLimitType"].as_str().unwrap_or("") {
+    let surpassed = if basis.window == limit_type(info) {
         format_surpassed_threshold(info)
     } else {
         String::new()
@@ -358,13 +364,13 @@ fn write_warning(
     windows: &[GatingWindow],
 ) -> Result<()> {
     let pct = info["utilization"].as_f64().unwrap_or(0.0) * 100.0;
-    let limit_type = info["rateLimitType"].as_str().unwrap_or("");
+    let limit_type = limit_type(info);
     // 停止判定に使わない枠（overage）の警告は、その % で止まると誤読されやすいので
     // `no auto-stop` を明示する。判定に使う枠の実測値は、主語が何であれ併記する。
     // 主語が 5 時間枠でも、警告に出ない 7 日枠の残量や、壊れて判定から外れた枠が
     // あることは、なぜ止まった（止まらなかった）のかを読むのに必要な情報になる。
-    let label = if limit_type.is_empty() || is_gating_type(limit_type) {
-        limit_type.to_string()
+    let label = if limit_type.is_empty() || is_gating_type(&limit_type) {
+        limit_type
     } else {
         format!("{limit_type}, no auto-stop")
     };
@@ -392,7 +398,7 @@ fn write_allowed(
     info: &serde_json::Value,
     windows: &[GatingWindow],
 ) -> Result<()> {
-    let limit_type = info["rateLimitType"].as_str().unwrap_or("");
+    let limit_type = limit_type(info);
     let resets_at = format_resets_at(info);
     let extras = format_overage_details(info);
     if extras.is_empty() && resets_at.is_empty() {
@@ -412,7 +418,7 @@ fn write_allowed(
     let details = if limit_type.is_empty() {
         extras
     } else if extras.is_empty() {
-        limit_type.to_string()
+        limit_type
     } else {
         format!("{limit_type} {extras}")
     };

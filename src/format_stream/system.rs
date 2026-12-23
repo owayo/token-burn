@@ -808,19 +808,19 @@ fn handle_hook_output(v: &serde_json::Value, out: &mut impl Write) -> Result<()>
     }
 
     let hook = first_non_empty_string(v, &["hook_name", "hook_event"]);
-    let hook = if hook.is_empty() { "hook" } else { hook };
+    let hook = truncate_inline(if hook.is_empty() { "hook" } else { hook }, 80);
     if !has_failure && let Some(message) = hook_system_message(detail) {
         writeln!(
             out,
             "\x1b[2m  \u{2139} Hook {}: {}\x1b[0m",
-            truncate_inline(hook, 80),
+            hook,
             truncate_inline(&message, 160)
         )?;
         return Ok(());
     }
     let mut attrs = Vec::new();
     if !outcome.is_empty() {
-        attrs.push(format!("outcome:{outcome}"));
+        attrs.push(format!("outcome:{}", truncate_inline(outcome, 40)));
     }
     if let Some(code) = exit_code {
         attrs.push(format!("exit:{code}"));

@@ -3,7 +3,7 @@
 
 use crate::format_stream::util::{
     first_string, format_byte_size, format_epoch_millis_clock, format_millis_as_seconds,
-    format_number, normalize_model_name, truncate_inline,
+    format_number, normalize_model_name, truncate_inline, without_controls,
 };
 
 /// `tool_use_result` が object でなく文字列または text ブロック配列だった場合の要約。
@@ -25,11 +25,15 @@ pub(crate) fn tool_result_string_summary(result: &serde_json::Value) -> Option<S
         }),
         _ => None,
     }?;
-    Some(format!("result:{}", truncate_inline(first_line, 80)))
+    Some(format!("result:{first_line}"))
 }
 
-fn first_meaningful_result_line(text: &str) -> Option<&str> {
-    text.lines().map(str::trim).find(|line| !line.is_empty())
+/// 空でない最初の行を短くしたもの。エスケープシーケンスだけの行は空とみなす。
+fn first_meaningful_result_line(text: &str) -> Option<String> {
+    without_controls(text)
+        .lines()
+        .map(|line| truncate_inline(line, 80))
+        .find(|line| !line.is_empty())
 }
 
 /// `tool_result_meta` から、対象ツールが実行されなかった理由を抽出する。
@@ -277,6 +281,20 @@ fn append_file_metadata(obj: &serde_json::Map<String, serde_json::Value>, attrs:
     }
 }
 
+/// `results` の要素 1 つに含まれる検索結果の件数。
+///
+/// WebSearch の `results` は「検索 1 回分の結果（`content` に title / url の配列）」と「要約の
+/// 文章（文字列）」が並ぶ。要素を数えると、何件見つかっても `results:2` のように出る。検索が
+/// 失敗した回の `content` はエラーの object。`content` が本文の文字列（または無い）なら、要素
+/// そのものが 1 件の結果。
+fn search_hits(result: &serde_json::Value) -> usize {
+    match result.get("content") {
+        Some(serde_json::Value::Array(hits)) => hits.len(),
+        Some(serde_json::Value::Object(_)) => 0,
+        _ => usize::from(result.is_object()),
+    }
+}
+
 fn append_search_metadata(
     obj: &serde_json::Map<String, serde_json::Value>,
     attrs: &mut Vec<String>,
@@ -291,7 +309,8 @@ fn append_search_metadata(
     // --- Web ツール（WebSearch / WebFetch）の結果メタデータ ---
     // WebSearch: 検索結果件数 / 検索回数（複数時のみ）/ 所要時間（秒の float）
     if let Some(results) = obj.get("results").and_then(|value| value.as_array()) {
-        attrs.push(format!("results:{}", results.len()));
+        let hits: usize = results.iter().map(search_hits).sum();
+        attrs.push(format!("results:{hits}"));
     }
     if let Some(searches) = obj
         .get("searchCount")

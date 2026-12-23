@@ -4,7 +4,8 @@
 
 use crate::format_stream::util::{
     first_non_empty_string, first_string, format_byte_size, format_epoch_millis_clock,
-    format_millis_as_seconds, normalize_model_name, truncate_inline,
+    format_millis_as_seconds, normalize_model_name, truncate_inline, truncate_str,
+    without_controls,
 };
 
 // --- normalize_model_name: Claude Code の壊れた装飾サフィックス ---
@@ -244,6 +245,36 @@ fn truncate_inline_empty_and_whitespace_only() {
     assert_eq!(truncate_inline("", 10), "");
     // 空白のみは正規化で空文字になる
     assert_eq!(truncate_inline("   \n\t  ", 10), "");
+}
+
+/// 閉じていないシーケンスは改行で終わる。改行を空白に畳んでから除くと、後ろの本文まで
+/// シーケンスの続きとみなして消してしまう。
+#[test]
+fn truncate_inline_keeps_the_text_after_an_unterminated_sequence() {
+    assert_eq!(truncate_inline("a\x1b]0;title\nb", 100), "a b");
+    assert_eq!(truncate_inline("a\x1bPdata\r\nb", 100), "a b");
+    // 制御文字を除いて空いた空白は畳む
+    assert_eq!(truncate_inline("a \x1b[31m b\u{7} \u{9c}c", 100), "a b c");
+}
+
+/// 上限まで見える文字を残す。除いたシーケンスの分を数えない。
+#[test]
+fn truncation_counts_only_visible_characters() {
+    let styled = "\x1b[1mx\x1b[0m".repeat(10);
+    assert_eq!(truncate_inline(&styled, 10), "x".repeat(10));
+    assert_eq!(truncate_str(&styled, 10), "x".repeat(10));
+    assert_eq!(truncate_str(&styled, 5), "xx...");
+}
+
+/// ほとんどの文字列には制御文字が無いので、複製せずに返す。
+#[test]
+fn text_without_controls_is_borrowed() {
+    use std::borrow::Cow;
+    assert!(matches!(
+        without_controls("plain\ttext\n日本語"),
+        Cow::Borrowed(_)
+    ));
+    assert_eq!(without_controls("a\x1b[0mb\r\nc"), "ab\nc");
 }
 
 #[test]
