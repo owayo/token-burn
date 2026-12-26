@@ -47,7 +47,7 @@ Connect [ai-usage](https://github.com/owayo/ai-usage) to automatically obtain ea
 - **Repository selection**: Discover Git repositories across scan directories, process the least-recently-modified first, and skip recently processed targets. Public-first ordering is configurable.
 - **Accounts**: Use multiple accounts with separate environments and history. `dedup_scope` can share processed-target history across accounts or providers.
 - **Usage limits**: Stop further tasks at a long-window usage limit, or pause until a short window resets. With ai-usage integration, confirmed recovery after a manual reset can resume the run early. Interrupted Claude Code sessions can continue on the next run.
-- **Logs**: Follow formatted Claude and Codex events, including tool calls, subagent activity, token usage, costs, and errors. The worker pane and per-task log show Claude Code hook notices and the reported duration of completed, failed, or stopped background tasks. Failure reasons are collected in `errors.txt`. Dry-run plans and monitor command displays redact environment assignments and credential options.
+- **Logs**: Follow formatted Claude and Codex events, including tool calls, subagent activity, token usage, costs, and errors. The worker pane and per-task log flag failures that Claude Code detects in Bash output even when the tool reports success. They also show hook notices and the reported duration of completed, failed, or stopped background tasks. Failure reasons are collected in `errors.txt`. Dry-run plans and monitor command displays redact environment assignments and credential options.
 
 ## Requirements
 

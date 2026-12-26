@@ -68,6 +68,23 @@ pub(crate) fn handle_tool_result_event(
                     name, owner, summary, metadata
                 )?;
             }
+        } else if raw_name.eq_ignore_ascii_case("bash")
+            && let Some(failure) = value["tool_use_result"]["hiddenRunFailure"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            // Bash 自体の成功と、出力から検出されたテストなどの失敗を区別する。
+            // 未知の値には本文が含まれ得るため、既知の種別だけを表示する。
+            let warning = match failure {
+                "tests" => "hidden-failure:tests",
+                "other" => "hidden-failure:other",
+                _ => "hidden-failure",
+            };
+            writeln!(
+                out,
+                "\x1b[33m  \u{26a0} {name}{owner} [{warning}]{metadata}\x1b[0m"
+            )?;
         } else {
             writeln!(
                 out,

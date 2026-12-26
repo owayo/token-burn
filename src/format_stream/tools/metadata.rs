@@ -44,13 +44,24 @@ pub(crate) fn tool_result_meta_metadata(meta: &serde_json::Value, tool_use_id: &
     let Some(entries) = meta.as_array() else {
         return String::new();
     };
-    entries
+    let Some(entry) = entries
         .iter()
         .find(|entry| entry["id"].as_str() == Some(tool_use_id))
-        .and_then(|entry| entry["non_execution_kind"].as_str())
-        .filter(|kind| !kind.is_empty())
-        .map(|kind| format!("not-executed:{}", truncate_inline(kind, 40)))
-        .unwrap_or_default()
+    else {
+        return String::new();
+    };
+    // 同じイベントに含まれる別のツールの拒否理由を混ぜない。
+    [
+        ("non_execution_kind", "not-executed"),
+        ("refused_by", "refused-by"),
+    ]
+    .into_iter()
+    .filter_map(|(key, label)| {
+        let detail = truncate_inline(entry[key].as_str()?, 40);
+        (!detail.is_empty()).then(|| format!("{label}:{detail}"))
+    })
+    .collect::<Vec<_>>()
+    .join(", ")
 }
 
 /// `tool_use_result` の補足情報から、見落とすと判断材料を失うものだけ短く表示する。
@@ -467,6 +478,10 @@ fn append_agent_metadata(
         .filter(|agent_id| !agent_id.is_empty())
     {
         attrs.push(format!("agent-id:{}", truncate_inline(agent_id, 40)));
+    }
+    // 送信の受け付けと、受信側の Agent に届いたことを区別する。
+    if obj.get("queuedForAgent").and_then(|value| value.as_bool()) == Some(true) {
+        attrs.push("queued-for-agent".to_string());
     }
     // SendMessage が停止中の Agent を再開した場合に返る識別子。
     if let Some(agent_id) = obj

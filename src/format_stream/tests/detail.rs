@@ -1121,3 +1121,18 @@ fn no_tool_input_can_break_the_detail_line() {
         assert!(length < 400, "{tool}: {length}");
     }
 }
+
+#[test]
+fn read_marks_explicit_large_reads_alongside_the_range() {
+    assert_eq!(
+        extract_tool_detail(
+            "Read",
+            r#"{"file_path":"a","offset":5,"limit":2,"allow_large":true}"#
+        ),
+        "a (offset=5, limit=2, allow_large)"
+    );
+    for flag in ["false", "null", "1", r#""true""#] {
+        let input = format!(r#"{{"file_path":"a","allow_large":{flag}}}"#);
+        assert_eq!(extract_tool_detail("Read", &input), "a");
+    }
+}

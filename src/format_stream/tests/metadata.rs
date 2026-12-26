@@ -1361,3 +1361,89 @@ fn tool_result_type_text_is_not_reported() {
         serde_json::from_str(r#"{"type":"text","filePath":"/repo/a.rs"}"#).unwrap();
     assert_eq!(tool_result_metadata(&result), "file:/repo/a.rs");
 }
+
+#[test]
+fn bash_hidden_failure_warns_even_when_the_tool_succeeded() {
+    let start = r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"b","name":"Bash"}]}}"#;
+    for (failure, is_error, expected) in [
+        (
+            serde_json::json!("tests"),
+            false,
+            "⚠ Bash [hidden-failure:tests]",
+        ),
+        (
+            serde_json::json!("other"),
+            false,
+            "⚠ Bash [hidden-failure:other]",
+        ),
+        (
+            serde_json::json!("private\n\u{1b}[2J"),
+            false,
+            "⚠ Bash [hidden-failure]",
+        ),
+        (serde_json::json!("tests"), true, "✗ Bash — failed"),
+        (serde_json::json!(" "), false, "✓ Bash"),
+        (serde_json::json!(false), false, "✓ Bash"),
+        (serde_json::Value::Null, false, "✓ Bash"),
+    ] {
+        let result = serde_json::json!({
+            "type":"user", "message":{"content":[{"type":"tool_result","tool_use_id":"b",
+                "is_error":is_error,"content":"failed"}]},
+            "tool_use_result":{"hiddenRunFailure":failure}
+        });
+        let output = run_process(&format!("{start}\n{result}"));
+        assert_eq!(strip_ansi(&output).trim(), expected);
+        assert!(!output.contains("private") && !output.contains("\x1b[2J"));
+    }
+}
+
+#[test]
+fn hidden_failure_keeps_the_bash_output_and_does_not_mark_another_tool() {
+    let input = [
+        r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"b","name":"Bash"},{"type":"tool_use","id":"r","name":"Read"}]}}"#,
+        r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"b"},{"type":"tool_result","tool_use_id":"r"}]},"tool_use_result":{"hiddenRunFailure":"tests","stdout":"summary"}}"#,
+    ].join("\n");
+    let clean = strip_ansi(&run_process(&input));
+    assert!(
+        clean.contains("⚠ Bash [hidden-failure:tests] [stdout:summary]"),
+        "{clean}"
+    );
+    assert!(clean.contains("✓ Read"), "{clean}");
+    assert_eq!(clean.matches("hidden-failure").count(), 1);
+}
+
+#[test]
+fn send_message_reports_only_an_explicit_queue_flag() {
+    assert_eq!(
+        tool_result_metadata(&serde_json::json!({"queuedForAgent":true})),
+        "queued-for-agent"
+    );
+    for value in [
+        serde_json::json!(false),
+        serde_json::json!("true"),
+        serde_json::Value::Null,
+    ] {
+        assert_eq!(
+            tool_result_metadata(&serde_json::json!({"queuedForAgent":value})),
+            ""
+        );
+    }
+}
+
+#[test]
+fn refusal_source_is_sanitized_and_matched_by_tool_id() {
+    let meta = serde_json::json!([
+        {"id":"a","non_execution_kind":"user-rejected"},
+        {"id":"b","non_execution_kind":"permission-rule","refused_by":"\u{1b}[31mhook\n"},
+        {"id":"c","refused_by":false}
+    ]);
+    assert_eq!(
+        tool_result_meta_metadata(&meta, "a"),
+        "not-executed:user-rejected"
+    );
+    assert_eq!(
+        tool_result_meta_metadata(&meta, "b"),
+        "not-executed:permission-rule, refused-by:hook"
+    );
+    assert!(tool_result_meta_metadata(&meta, "c").is_empty());
+}

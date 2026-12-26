@@ -21,6 +21,7 @@ pub(crate) fn handle_result(
     write_cost(v, &usage, out)?;
     write_duration(v, &usage, out)?;
     write_subagent_summary(v, out)?;
+    write_tool_call_summary(&v["tool_calls"], out)?;
     write_token_summary(summary, out)?;
     write_session_total(v, &usage, summary, out)?;
     write_cache_summary(summary, out)?;
@@ -29,6 +30,35 @@ pub(crate) fn handle_result(
     write_usage_metadata(v, out)?;
     write_model_usage(&usage, out)?;
     write_terminal_info(v, out)?;
+    Ok(())
+}
+
+/// 拒否されなかった呼び出しにも実行時エラーはあり得るため、成功件数とは区別する。
+fn write_tool_call_summary(calls: &serde_json::Value, out: &mut impl Write) -> Result<()> {
+    // 合計などの項目が増えても二重に数えないよう、観測した内訳だけを足す。
+    let count = |group: &str| {
+        ["read_only", "sent", "may_change"]
+            .into_iter()
+            .filter_map(|key| calls[group][key].as_u64())
+            .fold(0_u64, u64::saturating_add)
+    };
+    let refused = count("refused");
+    let not_refused = count("not_refused");
+    let mut parts = Vec::new();
+    if refused > 0 {
+        parts.push(format!("refused:{}", format_number(refused)));
+    }
+    if not_refused > 0 {
+        parts.push(format!("not-refused:{}", format_number(not_refused)));
+    }
+    if !parts.is_empty() {
+        let prefix = if refused > 0 {
+            "\x1b[33m\u{26a0}  "
+        } else {
+            "\x1b[2m   "
+        };
+        writeln!(out, "{prefix}tool calls {}\x1b[0m", parts.join(" "))?;
+    }
     Ok(())
 }
 

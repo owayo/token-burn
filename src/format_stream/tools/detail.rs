@@ -108,6 +108,9 @@ fn detail_read(v: &serde_json::Value) -> DetailResult {
     if let Some(view_range) = format_view_range(&v["view_range"]) {
         attrs.push(format!("range={view_range}"));
     }
+    if v["allow_large"].as_bool() == Some(true) {
+        attrs.push("allow_large".to_string());
+    }
     if !file.is_empty() && !attrs.is_empty() {
         return DetailResult::Handled(format!("{} ({})", truncate_str(file, 80), attrs.join(", ")));
     }

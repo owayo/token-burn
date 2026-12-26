@@ -1016,3 +1016,34 @@ fn run_model_usage_tolerates_broken_entries() {
     assert!(clean.contains("💰 $1.0000"), "{clean}");
     assert!(clean.contains("18,446,744,073,709,551,615"), "{clean}");
 }
+
+#[test]
+fn tool_call_refusals_are_distinct_from_permission_denials() {
+    let input = r#"{"type":"result","subtype":"success","tool_calls":{"refused":{"read_only":0,"sent":0,"may_change":3},"not_refused":{"read_only":279,"sent":0,"may_change":497}},"permission_denials":[{"tool_name":"Read"}]}"#;
+    let clean = strip_ansi(&run_process(input));
+    assert!(
+        clean.contains("⚠  tool calls refused:3 not-refused:776"),
+        "{clean}"
+    );
+    assert!(clean.contains("permission_denials 1 (Read)"), "{clean}");
+}
+
+#[test]
+fn tool_call_counts_ignore_invalid_data_and_saturate() {
+    for calls in [
+        "null",
+        "[]",
+        r#"{"refused":{"total":7,"sent":-1,"read_only":"3"}}"#,
+        r#"{"not_refused":{"sent":0}}"#,
+    ] {
+        let input = format!(r#"{{"type":"result","tool_calls":{calls}}}"#);
+        assert!(!run_process(&input).contains("tool calls"));
+    }
+    let input = r#"{"type":"result","tool_calls":{"not_refused":{"read_only":18446744073709551615,"sent":1,"total":4}}}"#;
+    let clean = strip_ansi(&run_process(input));
+    assert!(
+        clean.contains("tool calls not-refused:18,446,744,073,709,551,615"),
+        "{clean}"
+    );
+    assert!(!clean.contains("⚠") && !clean.contains(" refused:"));
+}
