@@ -72,6 +72,7 @@ token-burn/
 │   ├── init.rs             # config/prompt 雛形の初期化
 │   ├── config.rs           # TOML設定ファイルの読み込み・バリデーション
 │   ├── config_editor/      # 設定 TUI（文書編集・コメントと並びの保持・値の表記・入力・項目定義・描画）
+│   ├── env_command.rs      # env のオプションと代入の範囲（表示とフラグ挿入で共有）
 │   ├── platform.rs         # runner とモニターが共有するシェル（Bash の探索）・パス変換・終了通知、同じディレクトリかを見分けるキー（path_key）
 │   ├── platform/windows.rs # Windows の Job Object・開始ゲート・Git for Windows の探索
 │   ├── runtime/            # 独立 runner と再接続可能な分割 TUI
@@ -186,7 +187,7 @@ CI (`.github/workflows/ci.yml`) の quality ジョブは Linux と macOS で `ma
 
 実行ファイルが `codex` の場合、無人実行で承認待ちにより停止しないよう `-c approval_policy=never` を実行ファイル直後に自動付与します（`codex -c approval_policy=never exec ...`）。`codex exec` には `--ask-for-approval` フラグが無い（0.136.0）ため、サブコマンドのオプション表面に依存しない top-level の config override として挿入します。`--sandbox`（サンドボックス）とは独立した軸のため、サンドボックス指定の有無に関わらず付与します。ユーザーが承認方針を明示済みの場合（`-a` / `--ask-for-approval` / `-c approval_policy=...` / `--dangerously-bypass-approvals-and-sandbox`）は上書きしません。
 
-`provider = "codex"` のコマンドに通常の `env` 前置きがある場合は、オプションと代入を保ち、内側の実行ファイルの直後へ承認方針を挿入します。`env --` の区切りも Codex の `--` と混同せず、内側で指定済みの承認方針を尊重します。実行ファイルの位置（`executor::flags::env_command_index`）は、表示の伏せ字と同じ getopt の規則（共有の `display::ENV_SHORT_OPTIONS_WITH_VALUE`）で読みます。単独の `-u` / `-C` / `-P` しか値を取るものとして扱っていなかった頃は、`env -iu NAME codex exec` や `env --argv0 NAME codex exec` の `NAME` を実行ファイルとみなし、承認方針を env のオプションの位置へ挿していました（env が `illegal option -- c` で起動に失敗し、codex のタスクがすべて失敗する）。`env -S '<codex ...>'` / `--split-string` は実行ファイルとその引数を 1 つの文字列に収めるので、承認方針を挿せる独立した位置が無く、何も足しません（この形では文字列の中に自分で書く）。env の直後へ挿していた頃は `env -c approval_policy=never -S ...` になり、env がオプションの誤りで起動に失敗していました（macOS: `env: illegal option -- c`）。
+`provider = "codex"` のコマンドに通常の `env` 前置きがある場合は、オプションと代入を保ち、内側の実行ファイルの直後へ承認方針を挿入します。`env --` の区切りも Codex の `--` と混同せず、内側で指定済みの承認方針を尊重します。実行ファイルの位置（`executor::flags::env_command_index`）は、表示と共通の `env_command::parse_env_prefix` で求めます。`env` と `env.exe` の前置き代入には、ハイフンやピリオドを含む名前も使えます。設定の `env` 表のキー制限は変わりません。単独の `-u` / `-C` / `-P` しか値を取るものとして扱っていなかった頃は、`env -iu NAME codex exec` や `env --argv0 NAME codex exec` の `NAME` を実行ファイルとみなし、承認方針を env のオプションの位置へ挿していました（env が `illegal option -- c` で起動に失敗し、codex のタスクがすべて失敗する）。`env -S '<codex ...>'` / `--split-string` は実行ファイルとその引数を 1 つの文字列に収めるので、承認方針を挿せる独立した位置が無く、何も足しません（この形では文字列の中に自分で書く）。env の直後へ挿していた頃は `env -c approval_policy=never -S ...` になり、env がオプションの誤りで起動に失敗していました（macOS: `env: illegal option -- c`）。
 
 codex エージェントは既定で `codex exec --json` として起動し、イベントを `token-burn format-codex` で整形します（後述「codex の出力（format-codex）」）。`--json` は `exec`（別名 `e`）の直後に挿入します。`exec` の位置は、env の前置きと付与済みの承認方針を読み飛ばし、値を取る top-level オプション（`-c` / `-m` / `-p` / `-s` / `-a` / `-C` / `-i` / `--enable` / `--disable` / `--local-provider` / `--add-dir` / `--remote` / `--remote-auth-token-env` と各長形式）を値ごと飛ばして、最初の位置引数として探します。`--` 以降は探しません。`--json`（旧名 `--experimental-json`）が既にあれば足しません。`exec resume ...` でも `exec` の直後に置いた `--json` が効くことと、`e` が `exec` の別名であることは codex-cli 0.161.0 で確認済みです。`[[agents]]` の `codex_output`（`auto` | `json` | `human`、省略時 `auto`）で扱いを変えられます。`auto` は `exec` が見つかったときだけ整形し、見つからない構成（`exec` をラッパー自身が足す等）は従来どおり素通しします。JSONL でない出力を整形器へ流すと読めなくなるためです。`json` は `exec` が見つからなくても整形し（JSONL を出すというユーザーの申告に従う）、`human` は何も足さず素通しします。codex 以外のエージェントに `codex_output` を書くと設定読み込み時にエラーにします。効かない設定が黙って残ると、効いていると誤解したまま運用されるためです。codex かどうかの判定は、実行時のフラグ付与と同じ `config::agent_runs_cli` を使います（両者が食い違うと、検証を通った設定が実行時に無視される）。
 
@@ -214,7 +215,7 @@ codex の stdin は `/dev/null` にします（`CodexJson` と `CodexRaw` の両
 
 環境変数代入として伏せるのは、**実行ファイルより前に並ぶ `KEY=VALUE`**（`env FOO=1 cmd` の前置き）だけです。実行ファイル以降の `key=value` はサブコマンドのオプション値で、既定 config の `codex -c model='gpt-5.3-codex' -c model_reasoning_effort='xhigh'` や自動注入の `-c approval_policy=never` が該当します。位置を見ずに伏せると、ドライランの目的（何がどう起動されるかの確認）そのものが果たせません（モデル・reasoning effort・承認方針が丸ごと `<redacted>` になっていました）。`--api-key=...` のような認証系オプションの `KEY=VALUE` 形式は、位置に関わらず伏せます。
 
-`env -u KEY` / `--unset` / `-C` / `--chdir` / `-P` / `-a` / `--argv0` などのオプションとその値は実行ファイルではありません。その後の `KEY=VALUE` も前置きの環境変数として伏せます。短いオプションの束は getopt と同じ規則で読みます（`-iu NAME` / `-vC/tmp` / `-iS STRING` の `u` / `C` / `P` / `S` / `a` は値を取り、束の残りか次の引数がその値）。束を値を取らないオプションとして扱っていた頃は、次の値（NAME）を実行ファイルとみなし、後ろの `KEY=VALUE` や `-S` の値を伏せていませんでした。`env -S` / `--split-string` は認証値を含む複数の引数を 1 個へ収められるため、シェル文字列を再解釈せず表示用の値全体を伏せます。通常の実行ファイル直後の `mode=value` のような引数は環境変数扱いしません。
+`env -u KEY` / `--unset` / `-C` / `--chdir` / `-P` / `-a` / `--argv0` などのオプションとその値は実行ファイルではありません。その後の `KEY=VALUE` も前置きの環境変数として伏せます。短いオプションの束は getopt と同じ規則で読みます（`-iu NAME` / `-vC/tmp` / `-iS STRING` の `u` / `C` / `P` / `S` / `a` は値を取り、束の残りか次の引数がその値）。束を値を取らないオプションとして扱っていた頃は、次の値（NAME）を実行ファイルとみなし、後ろの `KEY=VALUE` や `-S` の値を伏せていませんでした。`env -S "client --token" VALUE` では認証値だけが分割文字列の外にあります。`-S` / `--split-string` の値から最後の引数までをまとめて伏せ、分割文字列を再解釈しません。通常の実行ファイル直後の `mode=value` のような引数は環境変数扱いしません。
 
 ### 停止の 2 種類（一時停止 pause / 恒久停止 stop）
 

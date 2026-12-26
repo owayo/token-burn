@@ -92,7 +92,7 @@ Only one run can be active for a configuration at a time. Use `token-burn attach
 ## Dry run
 
 - **Dry run**: Preview execution plan without running commands
-- **Credential-safe command display**: Redacts environment assignments and common credential option values as `<redacted>` in dry-run plans, the monitor, and ai-usage startup errors while executing the original values unchanged. Only `KEY=VALUE` pairs that precede the executable (the `env FOO=1 cmd` prefix) count as environment assignments — subcommand options such as `codex -c model='gpt-5.3-codex'` or the auto-injected `-c approval_policy=never` stay visible, since hiding them would defeat the point of a dry run. Assignments after options such as `env -u KEY` (also when bundled, as in `env -iu KEY`) are also redacted; `env -S` / `--split-string` arguments are redacted in full
+- **Command previews** hide the values of common credential options and assignments before the executable in `env` and `env.exe` commands. This includes names with dots or hyphens and assignments after options like `-iu KEY`. Options such as `codex -c model=example` remain visible. With `env -S` or `--split-string`, the preview replaces the split string and all following arguments with `<redacted>` because an option inside the string can take its value from the next argument. This applies to dry runs, the monitor, and ai-usage startup errors. The process receives the original values.
 
 ## Logs and state
 

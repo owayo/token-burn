@@ -3,6 +3,7 @@ mod cleanup;
 mod config;
 mod config_editor;
 mod display;
+mod env_command;
 mod executor;
 mod format_codex;
 mod format_stream;

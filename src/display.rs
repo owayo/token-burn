@@ -11,124 +11,51 @@ use crate::usage::ScheduleResolver;
 
 const REDACTED_COMMAND_VALUE: &str = "<redacted>";
 
-/// `env` の短いオプションのうち値を取るもの。`-u` / `-C` / `-S` は GNU と BSD、`-P` は BSD、
-/// `-a`（`--argv0`）は GNU coreutils の env にある。表示の伏せ字と、実行時に実行ファイルの
-/// 位置を探す `executor::flags::env_command_index` が同じ規則で読むよう共有する。
-pub(crate) const ENV_SHORT_OPTIONS_WITH_VALUE: [char; 5] = ['u', 'C', 'P', 'S', 'a'];
-
 /// ログや実行計画へ表示するコマンドから、秘密値になり得る引数を伏せる。
 pub fn format_command(command: &[String]) -> String {
+    use crate::env_command::{EnvPrefix, parse_env_prefix};
+
+    let prefix = parse_env_prefix(command);
     let mut rendered = Vec::with_capacity(command.len());
     let mut redact_next = false;
-    // 環境変数代入として扱うのは、実行ファイルより前に並ぶ `KEY=VALUE`（`env FOO=1 cmd`
-    // の前置き）だけに限る。実行ファイル以降の `key=value` はサブコマンドのオプション値で、
-    // 既定 config の `codex -c model='gpt-5.3-codex'` や自動注入の `-c approval_policy=never`
-    // が該当する。これらまで伏せると、ドライランの目的（何が起動されるかの確認）そのものが
-    // 果たせない（モデル・reasoning effort・承認方針が丸ごと `<redacted>` になる）。
-    let mut in_env_prefix = command.first().is_some_and(|arg| {
-        std::path::Path::new(arg).file_name() == Some(std::ffi::OsStr::new("env"))
-    });
-    let mut env_options = true;
-    let mut env_option_value = false;
-
     for (index, arg) in command.iter().enumerate() {
         if index == 0 {
             rendered.push(arg.clone());
             continue;
+        }
+        // `env -S "client --token" VALUE` のように分割文字列の外にも値が続く。
+        // 分割後の境界は決められないため、ここから末尾までまとめて伏せる。
+        if let EnvPrefix::Split {
+            index: split,
+            option,
+        } = &prefix
+            && index == *split
+        {
+            let space = if arg == option && !option.ends_with('=') {
+                " "
+            } else {
+                ""
+            };
+            rendered.push(format!("{option}{space}{REDACTED_COMMAND_VALUE}"));
+            break;
         }
         if redact_next {
             rendered.push(REDACTED_COMMAND_VALUE.to_string());
             redact_next = false;
             continue;
         }
-
-        // `env -u KEY TOKEN=... cmd` の -u とその値は、実行ファイルではない。
-        // ここで前置き区間を終えると、それ以降の認証情報が表示へ漏れる。
-        if in_env_prefix && env_options {
-            if env_option_value {
-                rendered.push(arg.clone());
-                env_option_value = false;
-                continue;
-            }
-            if arg == "--" {
-                rendered.push(arg.clone());
-                env_options = false;
-                continue;
-            }
-            // -S は引数 1 個の中へコマンドと認証オプションまで収められる。
-            // シェル文字列を再解釈せず、この表示用引数全体を伏せる。
-            if arg == "--split-string" {
-                rendered.push(arg.clone());
-                redact_next = true;
-                in_env_prefix = false;
-                continue;
-            }
-            if arg.starts_with("--split-string=") {
-                rendered.push(format!("--split-string={REDACTED_COMMAND_VALUE}"));
-                in_env_prefix = false;
-                continue;
-            }
-            // 短いオプションは束ね得る（`-iu NAME` / `-vC/tmp` / `-iS STRING`）。getopt と同じく、
-            // 最初に現れた値を取るオプションの後ろが値で、それが空なら次の引数が値。束を値を
-            // 取らないオプションとして扱うと、値を実行ファイルと取り違えて後ろの代入が漏れる。
-            if let Some(cluster) = arg
-                .strip_prefix('-')
-                .filter(|cluster| !cluster.is_empty() && !cluster.starts_with('-'))
-            {
-                match cluster.find(ENV_SHORT_OPTIONS_WITH_VALUE) {
-                    Some(at) if cluster[at..].starts_with('S') => {
-                        if at + 1 == cluster.len() {
-                            rendered.push(arg.clone());
-                            redact_next = true;
-                        } else {
-                            rendered.push(format!("-{}{REDACTED_COMMAND_VALUE}", &cluster[..=at]));
-                        }
-                        in_env_prefix = false;
-                    }
-                    Some(at) => {
-                        env_option_value = at + 1 == cluster.len();
-                        rendered.push(arg.clone());
-                    }
-                    None => rendered.push(arg.clone()),
-                }
-                continue;
-            }
-            if arg.starts_with('-')
-                && !is_sensitive_option(arg.split_once('=').map_or(arg.as_str(), |(key, _)| key))
-            {
-                env_option_value = matches!(arg.as_str(), "--unset" | "--chdir" | "--argv0");
-                rendered.push(arg.clone());
-                continue;
-            }
+        // 実行ファイル以降の `-c model=...` などは表示し、認証オプションは位置を問わず伏せる。
+        if let Some((key, _)) = arg.split_once('=')
+            && (is_sensitive_option(key)
+                || matches!(&prefix, EnvPrefix::Assignments(range) if range.contains(&index)))
+        {
+            rendered.push(format!("{key}={REDACTED_COMMAND_VALUE}"));
+            continue;
         }
-
-        match arg.split_once('=') {
-            // 認証系オプションの `--key=value` 形式は位置に関わらず伏せる。
-            Some((key, _)) if is_sensitive_option(key) => {
-                rendered.push(format!("{key}={REDACTED_COMMAND_VALUE}"));
-                continue;
-            }
-            Some((key, _)) if in_env_prefix && is_env_key(key) => {
-                rendered.push(format!("{key}={REDACTED_COMMAND_VALUE}"));
-                env_options = false;
-                continue;
-            }
-            _ => {}
-        }
-
-        // `=` を含まない引数が現れた時点が実行ファイル本体。以降は前置き代入ではない。
-        in_env_prefix = false;
         rendered.push(arg.clone());
         redact_next = is_sensitive_option(arg);
     }
-
     rendered.join(" ")
-}
-
-fn is_env_key(value: &str) -> bool {
-    let mut chars = value.chars();
-    matches!(chars.next(), Some('A'..='Z' | 'a'..='z' | '_'))
-        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
 fn is_sensitive_option(value: &str) -> bool {
@@ -266,6 +193,25 @@ mod tests {
     }
 
     #[test]
+    fn format_command_redacts_all_env_names_before_the_executable() {
+        for program in ["env", "/usr/bin/env", "env.exe"] {
+            let command = [
+                program,
+                "--",
+                "EXAMPLE-KEY=private",
+                "KEY=sample",
+                "client",
+                "mode=home",
+            ]
+            .map(String::from);
+            assert_eq!(
+                format_command(&command),
+                format!("{program} -- EXAMPLE-KEY=<redacted> KEY=<redacted> client mode=home")
+            );
+        }
+    }
+
+    #[test]
     fn format_command_redacts_env_assignments_after_unset_options() {
         for prefix in [
             vec!["env", "-u", "OLD_TOKEN"],
@@ -331,7 +277,7 @@ mod tests {
             ),
             (
                 vec!["env", "-vS", "client --token top-secret", "arg"],
-                "env -vS <redacted> arg",
+                "env -vS <redacted>",
             ),
         ] {
             let command: Vec<String> = args.into_iter().map(String::from).collect();
@@ -365,6 +311,21 @@ mod tests {
             let rendered = format_command(&command);
             assert!(rendered.contains("<redacted>"), "{rendered}");
             assert!(!rendered.contains("top-secret"), "{rendered}");
+        }
+    }
+
+    #[test]
+    fn format_command_hides_arguments_that_complete_a_split_string() {
+        for args in [
+            vec!["env", "-S", "MODE=home", "TOKEN=sample", "client"],
+            vec!["env", "-iSclient --token", "sample"],
+            vec!["env", "--split-string", "client --password", "sample"],
+            vec!["env", "--split-string=MODE=home", "TOKEN=sample", "client"],
+        ] {
+            let command: Vec<String> = args.into_iter().map(String::from).collect();
+            let rendered = format_command(&command);
+            assert!(!rendered.contains("sample"), "{rendered}");
+            assert!(rendered.ends_with("<redacted>"), "{rendered}");
         }
     }
 

@@ -1,5 +1,5 @@
-use crate::config::{CodexOutput, RuntimeAgent, agent_runs_cli, command_basename};
-use crate::display::ENV_SHORT_OPTIONS_WITH_VALUE;
+use crate::config::{CodexOutput, RuntimeAgent, agent_runs_cli};
+use crate::env_command::{EnvPrefix, parse_env_prefix};
 
 use super::OutputPipeline;
 
@@ -186,55 +186,13 @@ fn ensure_codex_unattended_flags(command: &mut Vec<String>) {
     command.insert(insert_at, "-c".to_string());
 }
 
-/// env の前置きがある場合、実行ファイルが独立した引数になっている位置を返す。
-///
-/// `-S` / `--split-string` は実行ファイルを含む引数列を 1 つの文字列に収めるので、独立した
-/// 位置が無い（`None`）。
-///
-/// 短いオプションは束ね得る（`-iu NAME` / `-vC/tmp` / `-iS STRING`）。getopt と同じく、最初に
-/// 現れた値を取るオプション（[`ENV_SHORT_OPTIONS_WITH_VALUE`]）の後ろが値で、それが空なら次の
-/// 引数が値になる。表示の伏せ字（`display::format_command`）と同じ規則で読む。単独の `-u` /
-/// `-C` / `-P` しか値を取るものとして扱っていなかった頃は、`env -iu NAME codex exec` の `NAME` を
-/// 実行ファイルとみなし、承認方針を `env -iu NAME -c approval_policy=never codex exec` の位置へ
-/// 挿していた（env が `illegal option -- c` で起動に失敗し、codex のタスクがすべて失敗する）。
+/// env の代入の直後が実行ファイル。分割文字列には独立した挿入位置がない。
 pub(super) fn env_command_index(command: &[String]) -> Option<usize> {
-    if command_basename(command) != "env" {
-        return Some(0);
+    match parse_env_prefix(command) {
+        EnvPrefix::Assignments(range) if range.end < command.len() => Some(range.end),
+        EnvPrefix::Assignments(_) => Some(0),
+        EnvPrefix::Split { .. } => None,
     }
-    let mut idx = 1;
-    let mut options = true;
-    while let Some(arg) = command.get(idx) {
-        if options && arg == "--" {
-            idx += 1;
-            options = false;
-        } else if options && arg.starts_with("--split-string") {
-            return None;
-        } else if options && matches!(arg.as_str(), "--unset" | "--chdir" | "--argv0") {
-            idx += 2;
-        } else if let Some(cluster) = arg
-            .strip_prefix('-')
-            .filter(|cluster| options && !cluster.is_empty() && !cluster.starts_with('-'))
-        {
-            match cluster.find(ENV_SHORT_OPTIONS_WITH_VALUE) {
-                Some(at) if cluster[at..].starts_with('S') => return None,
-                Some(at) if at + 1 == cluster.len() => idx += 2,
-                _ => idx += 1,
-            }
-        } else if options && arg.starts_with('-') {
-            idx += 1;
-        } else if arg.split_once('=').is_some_and(|(key, _)| {
-            !key.is_empty()
-                && key.bytes().enumerate().all(|(i, b)| {
-                    b == b'_' || b.is_ascii_alphabetic() || (i > 0 && b.is_ascii_digit())
-                })
-        }) {
-            options = false;
-            idx += 1;
-        } else {
-            return Some(idx);
-        }
-    }
-    Some(0)
 }
 
 /// ユーザーが codex の承認方針を明示済みかを判定する。
@@ -1095,6 +1053,8 @@ mod tests {
             vec!["env", "-iP", "/usr/local/bin"],
             vec!["env", "--argv0", "codex"],
             vec!["env", "-ia", "codex", "-uNAME", "-vC/tmp", "--unset=OTHER"],
+            vec!["env", "EXAMPLE-KEY=home", "TOKEN=sample"],
+            vec!["env.exe", "--", "example.key=home", "2ND=sample"],
         ] {
             let mut command: Vec<&str> = prefix.clone();
             command.extend(["codex", "exec"]);
